@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: 2021-2023 Constantine Evans <qslib@mb.costi.net>
 # SPDX-License-Identifier: EUPL-1.2
 
+import logging
 import pathlib
 
 import numpy as np
+import pytest
 
 from qslib import Experiment
 from qslib.protocol import Q_, UR, Exposure, FilterSet, Protocol, Stage, Step, _durformat
@@ -462,3 +464,247 @@ def test_rust_protocol_from_scpi_string():
     rust_prot2 = RustProtocol.from_scpi_string(s)
     assert rust_prot2.name == "testproto"
     assert rust_prot2.num_stages == 6
+
+
+def test_points_per_step_does_not_use_step_repeat():
+    """A step-level repeat runs inside the instrument's REPeat wrapper, which makes the
+    asynchronous hold finish before acquisition starts and nearly doubles the dwell."""
+    stage = Stage.stepped_ramp(75, 55, total_time="12 h", n_steps=50, points_per_step=3, collect=True)
+    scpi = Protocol([stage], filters=["x4-m4"]).to_scpi_string()
+
+    assert "STEP -repeat=" not in scpi
+    assert all(st.repeat == 1 for st in stage.steps)
+    assert len(stage.steps) == 3
+    assert stage.repeat == 50
+
+    # One HOLDANDCOLLECT per point, each of the requested duration.
+    assert scpi.count("HOLDANDCOLLECT") == 3
+    assert scpi.count("HOLDANDCOLLECT -tiff=False -quant=True -pcr=False 288") == 3
+
+
+def test_points_per_step_schedule():
+    """Unrolling the points must not change the temperatures or the timing."""
+    stage = Stage.stepped_ramp(75, 55, total_time="12 h", n_steps=50, points_per_step=3, collect=True)
+    df = stage.dataframe()
+
+    assert len(df) == 50 * 3
+    assert df["end_time"].iloc[-1] == 12 * 3600
+    assert (df["end_time"] - df["start_time"] == 288).all()
+
+    # The temperature steps once per cycle, not once per point.
+    per_cycle = df.groupby(level="cycle")["temperature_1"]
+    assert (per_cycle.nunique() == 1).all()
+    assert df["temperature_1"].iloc[0] == 75.0
+    assert round(df["temperature_1"].iloc[-1], 2) == 55.0
+    assert df["temperature_1"].nunique() == 50
+
+
+def test_points_per_step_multistep():
+    """The same holds for a ramp whose zones have different increments."""
+    stage = Stage.stepped_ramp(
+        [70, 71, 72, 73, 74, 75],
+        [50, 52, 54, 56, 58, 60],
+        total_time="6 h",
+        n_steps=20,
+        points_per_step=2,
+        collect=True,
+    )
+    scpi = Protocol([stage], filters=["x4-m4"]).to_scpi_string()
+
+    assert "STEP -repeat=" not in scpi
+    assert all(st.repeat == 1 for st in stage.steps)
+    assert len(stage.steps) == 20 * 2
+    assert stage.repeat == 1
+
+    df = stage.dataframe()
+    assert len(df) == 20 * 2
+    assert df["end_time"].iloc[-1] == 6 * 3600
+    # Both points of a step are at the same temperature.
+    assert df["temperature_1"].iloc[0] == df["temperature_1"].iloc[1] == 70.0
+    assert round(df["temperature_6"].iloc[-1], 2) == 60.0
+
+
+def test_validate_warns_about_collecting_step_repeat(caplog):
+    """A hand-written collecting step with a repeat still hits the instrument bug."""
+    prot = Protocol([Stage([Step(288, 75, collect=True, repeat=3)], repeat=50)], filters=["x4-m4"])
+    with caplog.at_level("WARNING", logger="qslib.protocol"):
+        prot.validate()
+    assert "twice as long" in caplog.text
+
+    caplog.clear()
+    prot = Protocol([Stage([Step(288, 75, collect=True)], repeat=50)], filters=["x4-m4"])
+    with caplog.at_level("WARNING", logger="qslib.protocol"):
+        prot.validate()
+    assert caplog.text == ""
+
+
+def test_stage_label_with_whitespace_roundtrips():
+    """A label containing whitespace must not displace the stage body.
+
+    This is the string `Machine.define_protocol` sends, so it must both parse back
+    and keep the label.
+    """
+    s = Stage.hold_for(80, "1 min", collect=True)
+    s._instrument_label = "80 C for 12 min; four x4-m4 points"
+    prot = Protocol([s], name="label test", filters=["x4-m4"])
+    prot.validate(fix=False)
+
+    scpi = prot.to_scpi_string()
+    assert '"80 C for 12 min; four x4-m4 points"' in scpi
+    assert '"label test"' in scpi
+
+    back = Protocol.from_scpi_string(scpi)
+    assert back.name == "label test"
+    assert back.stages[0]._instrument_label == "80 C for 12 min; four x4-m4 points"
+    assert back.stages[0].steps == prot.stages[0].steps
+
+
+def test_conventional_stage_label_is_not_quoted():
+    """Ordinary labels and names keep their previous, unquoted, serialization."""
+    prot = Protocol([Stage.hold_for(80, "1 min", collect=True)], name="testproto", filters=["x4-m4"])
+    prot.validate()
+    scpi = prot.to_scpi_string()
+    assert "STAGE 1 STAGE_1 <multiline.stage>" in scpi
+    assert '"' not in scpi.splitlines()[0]
+
+
+def test_scpi_string_paths_agree_on_quoting():
+    """The Rust and SCPICommand serializations quote whitespace labels the same way.
+
+    They do not agree for labels that look like numbers or booleans: the SCPICommand
+    path leaves those bare.  Both are readable, since the parser accepts a bare name.
+    """
+    s = Stage.hold_for(80, "1 min", collect=True)
+    s._instrument_label = "a label"
+    prot = Protocol([s], name="quoting", filters=["x4-m4"])
+    prot.validate()
+    assert '"a label"' in prot.to_scpi_string()
+    assert '"a label"' in prot.to_scpicommand().to_string()
+
+
+@pytest.mark.parametrize("label", ["2", "on", "1.5", "with space", "hash#label", "back\\slash"])
+def test_awkward_labels_survive_both_paths(label):
+    """A label that needs quoting must come back from either serialization."""
+    s = Stage.hold_for(80, "1 min", collect=True)
+    s._instrument_label = label
+    prot = Protocol([s], name="awkward", filters=["x4-m4"])
+
+    assert Protocol.from_scpi_string(prot.to_scpi_string()).stages[0]._instrument_label == label
+    # The SCPICommand path leaves bare tokens alone, so a numeric label comes back as
+    # the same text but a boolean-looking one does not; both must at least parse.
+    Protocol.from_scpi_string(prot.to_scpicommand().to_string())
+
+
+@pytest.mark.parametrize("name", ["20200220", "a protocol name", "off"])
+def test_awkward_protocol_names_parse_from_both_paths(name):
+    prot = Protocol([Stage.hold_for(80, "1 min", collect=True)], name=name, filters=["x4-m4"])
+    assert Protocol.from_scpi_string(prot.to_scpi_string()).name == name
+    # The SCPICommand path leaves bare tokens alone, so the name is still readable but
+    # a boolean-looking one comes back in its canonical spelling.
+    Protocol.from_scpi_string(prot.to_scpicommand().to_string())
+
+
+def test_validate_does_not_renumber_shared_stages():
+    prot = Protocol(
+        [
+            Stage([Step(60, 80)], index=1),
+            Stage([Step(60, 60)], index=2),
+            Stage([Step(60, 40)], index=3),
+        ],
+        name="shared",
+    )
+
+    sub = Protocol(prot.stages[1:], name="sub")
+    sub.validate()
+
+    assert [st.index for st in sub.stages] == [1, 2]
+    assert [st.index for st in prot.stages] == [1, 2, 3]
+    with pytest.raises(ValueError):
+        Protocol(prot.stages[1:], name="sub").validate(fix=False)
+
+
+def test_validate_does_not_relabel_shared_stages_read_back():
+    prot = Protocol.from_scpi_string(
+        Protocol(
+            [Stage.hold_for(80, "1 min"), Stage.hold_for(60, "1 min"), Stage.hold_for(40, "1 min")],
+            name="shared",
+        ).to_scpi_string()
+    )
+    assert [st._instrument_label for st in prot.stages] == ["STAGE_1", "STAGE_2", "STAGE_3"]
+
+    sub = Protocol(prot.stages[1:], name="sub")
+    sub.validate()
+
+    assert [st._instrument_label for st in sub.stages] == ["STAGE_1", "STAGE_2"]
+    assert [st._instrument_label for st in prot.stages] == ["STAGE_1", "STAGE_2", "STAGE_3"]
+    assert "STAGE_2" not in prot.to_scpi_string().split("STAGE_3")[1]
+
+
+def test_from_xml_leaves_pcr_off():
+    prot = Protocol(
+        [Stage([Step(60, 95)]), Stage([Step(30, 60, collect=True, pcr=False)], repeat=10)],
+        name="xml_pcr",
+        filters=["x1-m4"],
+    )
+    parsed = Protocol.from_xml(prot.to_xml()[0].getroot())
+    assert [step.pcr for stage in parsed.stages for step in stage.steps] == [False, False]
+
+
+def test_stage_labels_survive_an_eds_round_trip(tmp_path):
+    """AB's own stage labels should be kept when an experiment is saved and reloaded."""
+    exp = Experiment.from_file(pathlib.Path(__file__).parent / "test.eds")
+    labels = [st._instrument_label for st in exp.protocol.stages]
+    exp.save_file(tmp_path)
+    reloaded = Experiment.from_file(tmp_path / f"{exp.name}.eds")
+    assert [st._instrument_label for st in reloaded.protocol.stages] == labels
+
+
+@pytest.mark.parametrize(
+    ("step", "warns"),
+    [
+        (Step(60, 60, collect=True, repeat=3), True),
+        (Step(60, 60, filters=["x1-m4"], repeat=3), True),
+        (Step(60, 60, collect=False, filters=["x1-m4"], repeat=3), False),
+        (Step(60, 60, repeat=3), False),
+        (Step(60, 60, filters=["x1-m4"]), False),
+    ],
+)
+def test_validate_warns_about_repeated_collecting_step(caplog, step, warns):
+    with caplog.at_level(logging.WARNING, logger="qslib.protocol"):
+        Protocol([Stage([step])], filters=["x1-m4"]).validate()
+    assert ("collects data and has repeat=3" in caplog.text) == warns
+
+
+def test_instrument_label_property():
+    s = Stage.hold_for(80, "1 min")
+    assert s.instrument_label is None
+    s.instrument_label = "Anneal (slow)"
+    assert s._instrument_label == "Anneal (slow)"
+    prot = Protocol([s], name="labels")
+    assert Protocol.from_scpi_string(prot.to_scpi_string()).stages[0].instrument_label == "Anneal (slow)"
+
+
+@pytest.mark.parametrize(
+    "label,warns",
+    [("STAGE_1", False), ("a label", False), ("Anneal (slow) 1.5", False), ("semi;colon", True), ("Étape 1", True)],
+)
+def test_validate_warns_about_labels_the_server_refuses(caplog, label, warns):
+    s = Stage.hold_for(80, "1 min")
+    s.instrument_label = label
+    with caplog.at_level("WARNING", logger="qslib.protocol"):
+        Protocol([s], name="labels").validate()
+    assert ("not accepted by qslib-server" in caplog.text) == warns
+
+
+def test_info_str_shows_non_default_ramp_rate():
+    assert "ramp rate" not in Step(30, 60).info_str(1)
+    assert "37.5% ramp rate" in Step(30, 60, ramp_rate=37.5).info_str(1)
+    assert "50% ramp rate" in Step(30, 60, ramp_rate=50).info_str(1)
+    assert "37.5% ramp rate" in str(Protocol([Stage([Step(30, 60, ramp_rate=37.5)])]))
+
+
+def test_command_registration_leaves_no_module_names():
+    import qslib.protocol
+
+    assert not hasattr(qslib.protocol, "c")
+    assert not hasattr(qslib.protocol, "n")

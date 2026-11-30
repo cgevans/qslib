@@ -81,6 +81,32 @@ class _SampleWellsView(Mapping[str, list[str]]):
 
 @dataclass
 class PlateSetup:
+    """The samples on a plate, and the wells that they are in.
+
+    *LLM-written.*
+
+    Parameters
+    ----------
+    sample_wells : mapping of str to str or list of str, optional
+        Sample names and the well or wells of each, such as
+        ``{"control": "B1", "sample 1": ["A1", "A2"]}``.
+    samples : iterable of Sample or mapping of str to Sample, optional
+        :class:`Sample` objects, for samples that need descriptions or other
+        properties beyond a name and wells.
+    plate_type : {96, 384}, optional
+        The number of wells on the plate. The default is 96.
+
+    See Also
+    --------
+    from_array : Create a plate setup from an array of sample names laid out as the plate is.
+
+    Examples
+    --------
+    >>> from qslib import PlateSetup
+    >>> setup = PlateSetup({"control": "B1", "sample 1": ["A1", "A2"]})
+    >>> setup.sample_wells["sample 2"] = ["A3", "A4"]
+    """
+
     samples_by_name: Dict[str, Sample]
     plate_type: Literal[96, 384] = 96
 
@@ -89,6 +115,14 @@ class PlateSetup:
 
     @property
     def sample_wells(self):
+        """A mapping of sample names to lists of wells.
+
+        *LLM-written.*
+
+        Setting an item adds a sample or changes its wells:
+
+        >>> setup.sample_wells["sample 1"] = ["A1", "A2"]
+        """
         return _SampleWellsView(self.samples_by_name)
 
     @classmethod
@@ -149,6 +183,11 @@ class PlateSetup:
         """
         Given a sample, well, or list of the two, returns the corresponding
         wells.  Note that this relies on samples not having well-like names.
+
+        Raises
+        ------
+        KeyError
+            If a name is neither a sample nor a well.
         """
         wells = []
 
@@ -170,6 +209,17 @@ class PlateSetup:
         return sample.description or sample.name
 
     def sample_names_as_array(self) -> np.ndarray[Any, Any]:
+        """Return the sample names as an array laid out as the plate is.
+
+        *LLM-written.*
+
+        Returns
+        -------
+        numpy.ndarray
+            An array of shape (8, 12) or (16, 24), with rows A, B, ... and
+            columns 1, 2, ..., so that ``[0, 0]`` is well A1. Wells without a
+            sample contain None.
+        """
         n = self.well_samples.to_numpy()
         if self.plate_type == 96:
             return n.reshape((8, 12))
@@ -197,7 +247,31 @@ class PlateSetup:
         array: np.ndarray,  # TODO: tests for this
     ) -> PlateSetup:
         """Given an (8,12) or (16,24) array of sample names, create a PlateSetup.
-        Interprets None, "None", and "null" as empty wells."""
+
+        *Partly LLM-written.*
+
+        Interprets None, "None", and "null" as empty wells.
+
+        Parameters
+        ----------
+        array : numpy.ndarray
+            Sample names laid out as the plate is, with rows A, B, ... and
+            columns 1, 2, ..., so that ``[0, 0]`` is well A1. Wells with the
+            same name are put in the same sample.
+
+        Returns
+        -------
+        PlateSetup
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qslib import PlateSetup
+        >>> names = np.full((8, 12), None, dtype=object)
+        >>> names[0, :2] = "control"
+        >>> PlateSetup.from_array(names).sample_wells["control"]
+        ['A1', 'A2']
+        """
         if array.shape != (8, 12) and array.shape != (16, 24):
             raise ValueError("Array must be (8,12) or (16,24)")
         if array.shape == (8, 12):
@@ -326,11 +400,11 @@ class PlateSetup:
 
         Parameters
         ----------
-        picklist: PickList or str
+        picklist : kithairon.PickList or str
             The picklist to read.  If a string, it is treated as a path to a CSV picklist.
         plate_name: str or None
             The destination plate that the PlateSetup is for.  If None, and there is only one destination plate, that one is used.  If there are multiple destination plates, the user must specify one.
-        labware: Labware or None
+        labware : kithairon.Labware or None
             The Kithairon labware to use.  If None, the default labware is used.
 
         Raises

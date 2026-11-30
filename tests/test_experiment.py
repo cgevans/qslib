@@ -2,16 +2,113 @@
 # SPDX-License-Identifier: EUPL-1.2
 
 import ast
+import io
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 import pytest
 
-from qslib import Experiment, Protocol, Stage, Step
+from qslib import Experiment, Machine, Protocol, Stage, Step
 from qslib.experiment import DataNotAvailableError
 
 
 def test_create():
     Experiment(protocol=Protocol([Stage([Step(30, 25)])]))
+
+
+def test_roundtrip_preserves_backend_and_omits_http_token():
+    exp = Experiment(protocol=Protocol([Stage([Step(30, 25)])]))
+    exp.machine = Machine("instrument", server_port=7500, server_token="secret", backend="qslib")
+    saved = io.BytesIO()
+
+    exp.save_file(saved)
+    saved.seek(0)
+    restored = Experiment.from_file(saved)
+
+    assert restored.machine is not None
+    assert restored.machine.host == "instrument"
+    assert restored.machine.backend == "qslib"
+    assert restored.machine.server_port == 7500
+    assert restored.machine.server_token is None
+
+
+@pytest.mark.parametrize(("saved_backend", "expected"), [(None, "qslib"), ("scpi", "scpi")])
+def test_roundtrip_resolves_legacy_server_ports_without_probing(monkeypatch, saved_backend, expected):
+    exp = Experiment(protocol=Protocol([Stage([Step(30, 25)])]))
+    exp.machine = Machine("instrument", server_port=8765)
+    if saved_backend is None:
+        legacy = {"host": "instrument", "server_port": 8765}
+        monkeypatch.setattr(exp.machine, "asdict", lambda **_kwargs: legacy)
+
+    saved = io.BytesIO()
+    exp.save_file(saved)
+    saved.seek(0)
+    restored = Experiment.from_file(saved)
+
+    assert restored.machine is not None
+    assert restored.machine.backend == expected
+    assert restored.machine.server_port == 8765
+
+
+def _named_protocol(name: str) -> Protocol:
+    return Protocol([Stage([Step(30, 25)])], name=name)
+
+
+def test_protocol_source_priority_never_parses_display_xml_when_exact_source_exists(caplog):
+    exp = Experiment(_create_xml=False)
+    exp._protocol_from_log = _named_protocol("from_log")
+    exp._protocol_from_qslib = _named_protocol("from_qslib_file")
+    exp._tcprotocol_xml = """<TCProtocol>
+        <ProtocolName>display_approximation</ProtocolName>
+        <CollectionProfile><CollectionCondition>
+            <FilterSet Emission="mm4" Excitation="xquant"/>
+        </CollectionCondition></CollectionProfile>
+    </TCProtocol>"""
+
+    exp._resolve_protocol()
+
+    assert exp.protocol.name == "from_log"
+    assert exp._protocol_from_xml is None
+    assert "tcprotocol.xml" not in caplog.text
+
+    exp._protocol_from_machine = _named_protocol("from_live_scpi")
+    exp._resolve_protocol()
+    assert exp.protocol.name == "from_live_scpi"
+
+
+def test_display_xml_is_used_only_as_final_protocol_fallback():
+    display_protocol = _named_protocol("display_fallback")
+    display_xml = ET.tostring(display_protocol.to_xml()[0].getroot(), encoding="unicode")
+    exp = Experiment(_create_xml=False)
+    exp._tcprotocol_xml = display_xml
+
+    exp._resolve_protocol()
+
+    assert exp.protocol.name == "display_fallback"
+    assert exp._protocol_from_xml is not None
+
+
+def test_qsl_protocol_file_prevents_malformed_display_xml_parse(capsys):
+    exact_protocol = _named_protocol("lossless_qsl_file")
+    _display, qsl_xml = exact_protocol.to_xml()
+    exp = Experiment(_create_xml=False)
+    exp.root_dir.mkdir(parents=True)
+    (exp.root_dir / "qsl-tcprotocol.xml").write_text(ET.tostring(qsl_xml.getroot(), encoding="unicode"))
+    (exp.root_dir / "tcprotocol.xml").write_text(
+        """<TCProtocol>
+            <ProtocolName>display_approximation</ProtocolName>
+            <CollectionProfile><CollectionCondition>
+                <FilterSet Emission="mm4" Excitation="xquant"/>
+            </CollectionCondition></CollectionProfile>
+        </TCProtocol>"""
+    )
+
+    exp._update_from_tcprotocol_xml()
+    exp._resolve_protocol()
+
+    assert exp.protocol.name == "lossless_qsl_file"
+    assert exp._protocol_from_xml is None
+    assert capsys.readouterr().out == ""
 
 
 def test_fail_plots_temperature():
@@ -157,14 +254,7 @@ _HOST = "example.invalid"
 
 
 class _MachineUsed(ValueError):
-    """Raised at the first use of a stand-in machine, recording what was used.
-
-    A ValueError, so that fallback paths taken when a machine is unusable (such
-    as latest_from_machine falling back to storage) are followed rather than
-    cut short.
-
-    (LLM-generated)
-    """
+    """Record the first attempted use of a stand-in machine."""
 
     def __init__(self, host, attr):
         self.host = host
@@ -173,10 +263,7 @@ class _MachineUsed(ValueError):
 
 
 class _SentinelMachine:
-    """A Machine substitute that refuses to do anything but says what was asked.
-
-    (LLM-generated)
-    """
+    """A Machine substitute that records and rejects every operation."""
 
     def __init__(self, host, *args, **kwargs):
         from qslib import AccessLevel
@@ -200,6 +287,7 @@ def _a_protocol():
 # test_machine_methods_all_covered checks that this list stays complete.
 MACHINE_CALLS = {
     "abort": lambda m: _exp().abort(m),
+    "change_plate_setup": lambda m: _exp().change_plate_setup({"a": "A1"}, m),
     "change_protocol": lambda m: _exp().change_protocol(_a_protocol(), m),
     "change_protocol_from_now": lambda m: _exp().change_protocol_from_now([Stage([Step(30, 25)])], m),
     "from_machine": lambda m: Experiment.from_machine(m, "run"),
@@ -217,9 +305,7 @@ MACHINE_CALLS = {
 
 
 def _machine_methods():
-    """Public Experiment methods with a machine parameter, by annotation.
-    (LLM-generated)
-    """
+    """Find public Experiment methods with a machine parameter."""
     found = set()
     for name, attr in vars(Experiment).items():
         if name.startswith("_"):
@@ -237,9 +323,7 @@ def test_machine_methods_all_covered():
 
 @pytest.mark.parametrize("method", sorted(MACHINE_CALLS))
 def test_machine_methods_accept_hostname(method, monkeypatch):
-    """Giving a host name does the same thing as giving the Machine itself.
-    (LLM-generated)
-    """
+    """A host name and equivalent Machine select the same operation."""
     import qslib.experiment
 
     monkeypatch.setattr(qslib.experiment, "Machine", _SentinelMachine)
@@ -256,9 +340,7 @@ def test_machine_methods_accept_hostname(method, monkeypatch):
 
 
 def test_latest_from_machine_takes_the_running_experiment(monkeypatch):
-    """With a run in progress, that experiment is used, and storage is not consulted.
-    (LLM-generated)
-    """
+    """Prefer the running experiment without consulting storage."""
     from qslib.machine import Machine
 
     running = _exp()
@@ -281,9 +363,7 @@ def test_latest_from_machine_takes_the_running_experiment(monkeypatch):
 
 
 def test_latest_from_machine_takes_newest_run_in_storage(monkeypatch):
-    """With nothing running, the most recently modified stored run is used.
-    (LLM-generated)
-    """
+    """Use the newest stored run when nothing is running."""
     from qslib.machine import Machine
 
     seen = []
@@ -329,6 +409,7 @@ class _Connecting(Exception):
 # test_controller_commands_all_covered checks that this list stays complete.
 CONTROLLER_COMMANDS = {
     "abort": lambda exp: exp.abort(),
+    "change_plate_setup": lambda exp: exp.change_plate_setup({"a": "A1"}),
     "change_protocol": lambda exp: exp.change_protocol(_a_protocol()),
     "change_protocol_from_now": lambda exp: exp.change_protocol_from_now([Stage([Step(30, 25)])]),
     "pause_now": lambda exp: exp.pause_now(),
@@ -339,7 +420,7 @@ CONTROLLER_COMMANDS = {
 
 
 def _controller_commands():
-    """Public Experiment methods whose body asks for Controller access."""
+    """Public Experiment methods whose body asks for Controller access, directly or through _control_run."""
     import inspect
 
     import qslib.experiment
@@ -351,7 +432,8 @@ def _controller_commands():
             continue
         for method in node.body:
             if isinstance(method, ast.FunctionDef) and not method.name.startswith("_"):
-                if "AccessLevel.Controller" in ast.unparse(method):
+                source = ast.unparse(method)
+                if "AccessLevel.Controller" in source or "self._control_run(" in source:
                     found.add(method.name)
     return found
 

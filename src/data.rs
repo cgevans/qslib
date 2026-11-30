@@ -24,8 +24,6 @@ use pyo3::exceptions::PyValueError;
 #[cfg(feature = "python")]
 use pyo3_polars::PyDataFrame;
 
-// use once_cell::sync::Lazy;
-
 // static WELL_DATA_SCHEMA: Lazy<Schema> = Lazy::new(|| {
 //     Schema::from_iter(vec![
 //         Field::new("filter_set".into(), DataType::String),
@@ -40,6 +38,7 @@ use pyo3_polars::PyDataFrame;
 //     ])
 // });
 
+/// An excitation and emission filter pair, such as ``x1-m4``.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "python",
@@ -155,6 +154,8 @@ impl FilterSet {
         self.quant
     }
 
+    /// Make a FilterSet from a string such as ``"x1-m4"`` or ``"x1,m4,quant"``,
+    /// or return an existing FilterSet unchanged.
     #[staticmethod]
     fn fromstring(value: &Bound<'_, pyo3::PyAny>) -> PyResult<Self> {
         // If it's already a FilterSet, return it
@@ -907,7 +908,9 @@ pub fn reconstruct_filterdata(
 fn detect_cal_prefix(archive: &mut ::zip::ZipArchive<std::fs::File>) -> String {
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name().to_string();
+            let Ok(name) = entry.name() else {
+                continue;
+            };
             if name.starts_with("apldbio/sds/calibrations/") {
                 return "apldbio/sds/calibrations/".to_string();
             }

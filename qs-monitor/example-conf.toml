@@ -1,38 +1,73 @@
-## QS Monitor configuration
-## Multiple instrument configuration example
+# qs-monitor configuration example
 
-## Global settings
+# Global settings
 [global]
+shutdown_drain_seconds = 20
+# Matrix reminder interval while an instrument stays in the Error state (0: none)
+# error_reminder_hours = 24
+# Matrix message once a machine has been disconnected this long (0: none)
+# disconnect_alert_minutes = 60
+# Copy each instrument's kernel log and logcat here when it reports a Fatal
+# error, keeping the newest system_log_copies for each machine.
+# system_log_dir = "/var/lib/qs-monitor/system-logs"
+# system_log_copies = 20
 
 
 [[machines]]
-name = "qpcr1"
-host = "qpcr1"
+name = "qpcr-example"
+host = "qpcr-example"
+# Optional qslib-server mode. Omit for direct SCPI subscriptions.
+# server_port = 7500
+# Omit the token when the server grants anonymous Observer access.
+# server_token = "replace-me"
+# Optional: subscribe to Image events and preserve every announced TIFF under
+# <dir>/<run>/apldbio/sds/images/. Use a distinct root for each machine.
+# qslib-server HTTP is preferred because tiff=False images are transient;
+# Observer EXP:READ? is the immediate fallback.
+# tiff_capture_dir = "/var/lib/qs-monitor/tiff-captures/qpcr-example"
+# Optional group for the administrator-provisioned setgid capture tree.
+# TIFFs and manifests are 0640; directories are 2750.
+# tiff_capture_group = "users"
+# Opt in to desired-state management of the on-instrument server. Release
+# bundles include the paired static ARMv7 binary at this stable symlink path.
+# qs-monitor reinstalls and launches it after an instrument reboot, and updates
+# a stale running copy once the experiment is idle.
+# [machines.server_management]
+# binary = "/opt/qs-monitor/current/qslib-server-armv7"
+# remote_path = "/data/qslib-server"
+# file_root = "/data/vendor/IS"
+# interface = "eth0"              # private bind IP is rediscovered after reboot
+# listen_address = "169.254.1.2"  # optional alternative to interface discovery
+# check_interval_seconds = 60
+# update_while_running = false
+# scpi_password = "instrument-controller-password" # if Controller is gated
 
 
 [[machines]]
-name = "qpcr2"
-host = "qpcr2"
+name = "qpcr-example-2"
+host = "qpcr-example-2"
 
 [[machines]]
-name = "qpcr3"
-host = "qpcr3"
+name = "qpcr-example-3"
+host = "qpcr-example-3"
 
 [[machines]]
-name = "qpcr4"
-host = "qpcr4"
+name = "qpcr-example-4"
+host = "qpcr-example-4"
 
 
-## Matrix bot for notification and control
+# Matrix notifications and control
 [matrix]
 host = "https://matrix.org"
 user = "qsbot"
 password = "your-secure-password"
 rooms = ["!roomid:matrix.org"]
-session_file = "matrix_session.json"
+allowed_users = ["@operator:matrix.org"] # Optional for commands (room-only authorization); required for allow_verification
+session_file = "/var/lib/qs-monitor/matrix_session.json"
 allow_verification = false  # Enable temporarily for session verification
 allow_commands = true      # Allow commands to be sent to the bot
 allow_control = false      # Allow commands that can control the instruments
+allow_raw_commands = false # Permit !command; requires allow_control
 
 # InfluxDB settings for status and log tracking
 [influxdb]
@@ -41,7 +76,7 @@ org = "my-org"
 bucket = "qpcr-data"
 token = "your-token-here"
 batch_size = 100  # Optional, defaults to 100
-flush_interval_ms = 1000  # Optional, defaults to 1000ms
+flush_interval_ms = 10000  # Optional, defaults to 10000ms
 
-## Optional stdout logging can be enabled without configuration
+# Optional stdout logging
 # [stdout]

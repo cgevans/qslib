@@ -5,18 +5,27 @@
 Tutorial
 ========
 
+.. currentmodule:: qslib
+
 Defining a new experiment
 -------------------------
 
-Experiments are generally defined by two parts: a temperature :any:`Protocol`, which tells the machine how to run the experiment, and a :any:`PlateSetup`, which describes the samples in the experiment in some level of detail, but does not change how the machine runs the experiment, and can be changed at any time, including after the run has completed.
+Experiments are generally defined by two parts: a temperature
+:class:`qslib.protocol.Protocol`, which tells the machine how to run the
+experiment, and a :class:`qslib.plate_setup.PlateSetup`, which describes the
+samples without changing how the machine runs.
 
 Protocols are hierarchical sets of instructions with three levels:
 
-- A Protocol is made up of :any:`Stage`\ s, which it runs in sequence.  Each Stage repeats for one or more cycles.
+- A protocol is made up of :class:`qslib.protocol.Stage` objects, which it runs
+  in sequence. Each stage repeats for one or more cycles.
 
-- A Stage, for every cycle, runs a sequence of one or more Steps.  The Steps may have changes ('increments') every cycle, for example, making a hold longer, or lowering a temperature.  The usual :any:`Step`, which is mostly compatible with AB's software, holds for some amount of time at some temperatures, and then optionally takes a fluorescence reading at the end of the step.
+- For every cycle, a stage runs one or more steps. Steps may change on each
+  cycle. A :class:`qslib.protocol.Step` holds temperatures for a duration and
+  can take a fluorescence reading.
 
-- However, the QuantStudio server actually sees a step as a sequence of several SCPI (machine) commands, which may implement something other than a standard Step, for example, changing exposure settings.  QSLib implements this as a :any:`CustomStep`.  Steps may *also* repeat their commands some number of times, which AB's software calls 'points' instead of cycles.
+- :class:`qslib.protocol.CustomStep` supports lower-level sequences of SCPI
+  commands, such as exposure changes.
 
 QSLib also has convenience methods for constructing some common stages:
 
@@ -43,11 +52,13 @@ details, we could do:
         ], filters=["x3-m5"]
     )
 
-Plate setups have :ref:`Sample`\ s, which may be in one or more wells.  So, to create a simple plate setup, we might do:
+Plate setups contain :class:`qslib.plate_setup.Sample` objects, which may be
+assigned to one or more wells:
 
 >>> plate_setup = PlateSetup({"sample_A": "A1", "sample_B": ["A2", "A3"]})
 
-There is also the function :ref:`PlateSetup.from_array`, if you have an plate-sized array of sample names.
+Use :meth:`qslib.plate_setup.PlateSetup.from_array` for a plate-sized array of
+sample names.
 
 However, note that the plate setup does not change the data the machine collects: all filters collected by the protocol are collected for all wells, in the same way.
 
@@ -76,7 +87,9 @@ or
 Running and controlling the experiment
 --------------------------------------
 
-QSLib's preferred setup for connections is to have the QuantStudio machine isolated from the internet, with no password required for Observer and Controller access, and with port 7000 accessible only from selected computers.  See :ref:`setup` for more information.  With this setup, many commands in QSLib can simply take the machine's hostname (or, if using an SSH tunnel, :code:`"localhost"`), in order to communicate with it.  So, if we have a machine with hostname example-qpcr, and we'd like to run our experiment from above on it, we could do:
+QSLib's preferred setup isolates the QuantStudio machine from the internet.
+See :doc:`setup` for details. With this setup, commands can use the machine's
+hostname directly:
 
 >>> exp.run("example-qpcr")
 
@@ -93,15 +106,19 @@ We can, with reasonable efficiency, update the experiment on our computer with t
 
 >>> exp.sync_from_machine()
 
-Then, we can use any of the methods below in :ref:`data`.
+The updated experiment then exposes the data described below.  Only new or changed
+files are copied; a record of copied files is kept in the experiment's folder.
+Acquisition images (TIFFs, saved only when a protocol asks for them) are large and
+left out unless you pass ``include_images=True``.  For a long copy, ``progress`` takes
+a function that is called with the file name, the bytes copied so far and the total.
 
 At some point, we might want to pause the run, and take out a sample.
 
->>> exp.pause()
+>>> exp.pause_now()
 
 or, if we want to specify the machine:
 
->>> exp.pause("example-qpcr")
+>>> exp.pause_now("example-qpcr")
 
 Then:
 
@@ -129,11 +146,45 @@ QSLib will ensure that the new protocol is compatible with the running protocol 
 - The *current* stage can't have its steps modified (one or more cycles may have already run), but can have the number of repeats/cycles changed, so long as the number is greater than or equal to the current cycle number (keep in mind that for fast stages, the machine may finish a cycle while you are writing the new protocol).  This is primarily useful for extending, or cutting short, the current cycle.  (FIXME: it may be useful to have a "I don't care what the current cycle is, just end the stage after the current one" designation, like setting the repeats to -1.)
 - Anything that is *past* the current stage can be modified arbitrarily (new stages can be added, and stages can be deleted or modified in any way).
 
-At some point, we may want to stop the run before it is finished.  There are two options.  We can use :any:`Experiment.stop` to stop the run when the current cycle is done, or we can use :any:`Experiment.abort` to stop it immediately.
+*LLM-written (Claude Opus 5.5, GPT-6)*
 
-After a run is finished, we can use :any:`Experiment.sync_from_machine` to update our copy, or we can get a clean copy:
+The plate setup can also be changed on the machine, for example if the run was started without one:
 
->>> exp = Experiment.from_machine("example-experiment")
+>>> exp.change_plate_setup({"sample_A": "A1", "sample_B": ["A2", "A3"]})
+
+This replaces all samples in the run's plate setup file on the machine, keeping the file's other contents, and then
+updates the local copy.  The instrument does not use this file to run the protocol, so the change affects only the
+records of the run.  The file is included when the machine collects the run into an EDS file; a change made after that
+does not alter the EDS file.  Assigning to :attr:`~qslib.experiment.Experiment.plate_setup` or
+:attr:`~qslib.experiment.Experiment.sample_wells` changes only the local copy; ``exp.change_plate_setup()`` with no
+argument then writes the experiment's current plate setup to the machine.
+The run folder must already exist over direct SCPI; HTTP file writes can create missing folders.
+
+If the run has already finished, it is usually simpler to change the plate setup of a saved file, which does not
+need the machine at all:
+
+>>> exp = Experiment.from_file("example-file-name.eds")
+>>> exp.plate_setup = PlateSetup({"sample_A": "A1", "sample_B": ["A2", "A3"]})
+>>> exp.save_file("example-file-name.eds", overwrite=True)
+
+Use :meth:`qslib.experiment.Experiment.stop` to stop after the current cycle or
+:meth:`qslib.experiment.Experiment.abort` to stop immediately.
+
+After a run finishes, use
+:meth:`qslib.experiment.Experiment.sync_from_machine` to update the local copy,
+or load a clean copy:
+
+>>> exp = Experiment.from_machine("example-qpcr", "example-experiment")
+
+*LLM-written (Claude Opus 5.5)*
+
+Every loader that reads from a machine takes ``include_images``.  Images are left out
+of running and uncollected runs by default, and included from completed runs in
+storage, so that a copy of a stored run is complete.  With
+``include_images=False`` and qslib-server, the image data of a stored run is not
+transferred.  The loaders do not report progress or continue an interrupted copy;
+for a long transfer, such as a run with many images, use
+:meth:`qslib.experiment.Experiment.sync_from_machine`, which does both.
 
 You can save the experiment to a file with
 
@@ -156,7 +207,10 @@ Accessing experiment data
 
 QSLib can provide access to most data collected by QuantStudio machines, at a lower level and significantly beyond what AB's software provides (please contact me if there is something you'd like easier access to).  However, the two main items are temperature readings during the run, and machine-calibrated, but not fluorophore-calibrated, fluorescence measurements, roughly what you might expect as a reasonably raw reading (with some no-fluorophore background subtraction).
 
-Temperature data are in :ref:`Experiment.temperatures`, and fluorescence data (and temperature readings during collection) are in :ref:`Experiment.welldata`.
+Temperature readings are available through
+:attr:`qslib.experiment.Experiment.temperatures`; fluorescence data and
+collection temperatures are available through
+:attr:`qslib.experiment.Experiment.filter_data`.
 
 To plot temperatures, you can use:
 
@@ -166,7 +220,8 @@ To plot fluorescence data, you can use:
 
 >>> exp.plot_over_time()
 
-If your experiment included an anneal and melt, you can also use the :ref:`Experiment.plot_anneal_melt` method:
+For an anneal-and-melt experiment, use
+:meth:`qslib.experiment.Experiment.plot_anneal_melt`:
 
 >>> exp.plot_anneal_melt()
 

@@ -5,6 +5,7 @@
 
 from pathlib import Path
 
+import polars as pl
 import pytest
 
 from qslib import Experiment
@@ -61,6 +62,7 @@ def test_experiment_stages_has_name_and_number():
         {"stages": 2},
         {"start_time": "stage"},
         {"start_time": "stage", "stages": 2},
+        {"start_time": "stage", "stages": slice(3, 1, -1)},
     ],
 )
 def test_plot_over_time_altair_stage_selection(kwargs):
@@ -68,3 +70,39 @@ def test_plot_over_time_altair_stage_selection(kwargs):
     exp = Experiment.from_file(_TESTS_DIR / "test.eds")
     chart = exp.plot_over_time_altair(**kwargs)
     assert chart is not None
+
+
+@pytest.mark.parametrize(
+    "stages",
+    [
+        slice(2, 5),
+        slice(None, 4),
+        slice(2, None, 2),
+        slice(5, 1, -1),
+        slice(6, None, -2),
+        slice(None, 2, -1),
+        slice(None, None, -1),
+        [3, 1],
+        4,
+    ],
+)
+def test_stage_selection_matches_stage_numbers(stages):
+    from qslib.experiment import _stage_selection
+
+    numbers = list(range(1, 7))
+    if isinstance(stages, slice):
+        expected = set(range(7)[stages]) - {0}
+    else:
+        expected = {stages} if isinstance(stages, int) else set(stages)
+    frame = pl.DataFrame({"stage": numbers})
+    selected = _stage_selection(pl.col("stage"), stages)
+    found = set(frame["stage"] if selected is None else frame.filter(selected)["stage"])
+    assert found == expected
+
+
+@pytest.mark.parametrize("stages", [slice(1, 5, 0), slice(None, None, -2)])
+def test_stage_selection_rejects_slices_it_cannot_follow(stages):
+    from qslib.experiment import _stage_selection
+
+    with pytest.raises(ValueError):
+        _stage_selection(pl.col("stage"), stages)

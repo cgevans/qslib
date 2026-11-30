@@ -137,7 +137,10 @@ impl EdsArchive {
                 .by_index(i)
                 .map_err(|e| EdsError::Zip(format!("Failed to read ZIP entry: {}", e)))?;
 
-            let name = file.name().to_string();
+            let name = file
+                .name()
+                .map_err(|e| EdsError::Zip(format!("Invalid ZIP entry name: {}", e)))?
+                .to_string();
             // Security: reject paths with .. or absolute paths
             if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
                 continue;

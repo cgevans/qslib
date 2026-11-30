@@ -1,8 +1,5 @@
 name: Documentation
 
-# This repository is a GitHub Pages project site. The cgevans.github.io account
-# site owns the docs.costi.net custom domain, so this site is served beneath
-# that domain at /qslib/.
 on:
   push:
     branches:
@@ -14,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pages-${{ github.ref }}
+  group: docs-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -42,28 +39,3 @@ jobs:
           tool: just@1.45.0
       - name: Build documentation
         run: just docs
-      - name: Configure GitHub Pages
-        if: github.event_name != 'pull_request'
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      - name: Upload GitHub Pages artifact
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: docs/_build/html
-
-  deploy:
-    name: Deploy documentation
-    if: github.event_name != 'pull_request'
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    permissions:
-      contents: read
-      pages: write # Publish the built Pages artifact.
-      id-token: write # Authenticate the deployment to GitHub Pages.
-    runs-on: ubuntu-24.04
-    needs: build
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0

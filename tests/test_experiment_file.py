@@ -55,6 +55,10 @@ def test_save_file_uses_deflate(exp: Experiment, tmp_path: Path, use_stream: boo
         assert messages.compress_size < messages.file_size
 
 
+def test_filter_data_polars_preserves_time_order(exp: Experiment) -> None:
+    assert exp.filter_data_polars["timestamp"].is_sorted()
+
+
 def test_props(exp: Experiment, exp_reloaded: Experiment) -> None:
     assert exp.name == "2020-02-20_170706"
 
@@ -219,6 +223,108 @@ def test_plot_over_time_filter_order(exp: Experiment) -> None:
 def test_plot_subtrbymean(exp: Experiment) -> None:
     axf, axt = exp.plot_over_time(process=SubtractByMeanPerWell(2), annotate_stage_lines=False)
     assert axf.get_ylabel() == "fluorescence (subtr. by mean)"
+
+
+def test_stage_selection_limits_stage_lines() -> None:
+    import matplotlib.pyplot as plt
+    import polars as pl
+
+    exp = Experiment.from_file(_TESTS_DIR / "test.eds")
+    assert exp.activestarttime is not None
+    starts = [exp.activestarttime + datetime.timedelta(minutes=m) for m in (-1, 0, 10, 20, 30, 40)]
+    exp.stages = pl.DataFrame(
+        {
+            "stage": ["PRERUN", "1", "2", "3", "4", "POSTRun"],
+            "start_time": starts,
+            "end_time": starts[1:] + [starts[-1] + datetime.timedelta(minutes=1)],
+        }
+    )
+
+    def line_positions(stages) -> list[float]:
+        _, ax = plt.subplots()
+        ax.set_xlim(-5, 100)
+        exp._annotate_stages(ax, True, False, 105, stages=stages, x_units="m")
+        positions = sorted(float(line.get_xdata()[0]) for line in ax.get_lines())
+        plt.close(ax.figure)
+        return positions
+
+    assert line_positions([2, 4]) == [10.0, 30.0]
+    assert line_positions(3) == [20.0]
+    assert line_positions(slice(2, 4)) == [10.0, 20.0]
+    assert line_positions(slice(None)) == [-1.0, 0.0, 10.0, 20.0, 30.0, 40.0]
+    assert line_positions(False) == [-1.0, 0.0, 10.0, 20.0, 30.0, 40.0]
+
+
+def test_plot_over_time_plots_only_selected_stages(monkeypatch: pytest.MonkeyPatch) -> None:
+    import matplotlib.pyplot as plt
+    import polars as pl
+
+    exp = Experiment.from_file(_TESTS_DIR / "test.eds")
+    hour = datetime.timedelta(hours=1)
+    # The test file only has data from stage 2, so add copies as stages 1 and 3.
+    stage2 = exp.filter_data_polars
+    assert stage2["stage"].unique().to_list() == [2]
+    data = pl.concat(
+        [
+            stage2.with_columns(stage=pl.lit(1, dtype=stage2["stage"].dtype), timestamp=pl.col("timestamp") - hour),
+            stage2,
+            stage2.with_columns(stage=pl.lit(3, dtype=stage2["stage"].dtype), timestamp=pl.col("timestamp") + hour),
+        ]
+    )
+    monkeypatch.setattr(Experiment, "filter_data_polars", property(lambda self: data))
+
+    def plotted_times(stages) -> np.ndarray:
+        (ax,) = exp.plot_over_time(
+            "Sample .*", stages=stages, temperatures=False, stage_lines=False, annotate_events=False, legend=False
+        )
+        times = np.concatenate([line.get_xdata() for line in ax.get_lines()])
+        plt.close(ax.figure)
+        return np.sort(times)
+
+    all_times = plotted_times(slice(None))
+    stage2_times = plotted_times(2)
+    assert 0 < len(stage2_times) == len(all_times) / 3
+    assert np.array_equal(stage2_times, all_times[len(stage2_times) : 2 * len(stage2_times)])
+    assert len(plotted_times([1, 3])) == 2 * len(stage2_times)
+    assert stage2_times.min() > plotted_times(1).max()
+
+
+def test_plot_over_time_processes_before_selecting_stages(monkeypatch: pytest.MonkeyPatch) -> None:
+    import matplotlib.pyplot as plt
+    import polars as pl
+
+    from qslib.processors import NormToMeanPerWell
+
+    exp = Experiment.from_file(_TESTS_DIR / "test.eds")
+    hour = datetime.timedelta(hours=1)
+    # Stage 1 is a copy of stage 2 at half the fluorescence, used only as the baseline.
+    stage2 = exp.filter_data_polars
+    data = pl.concat(
+        [
+            stage2.with_columns(
+                stage=pl.lit(1, dtype=stage2["stage"].dtype),
+                timestamp=pl.col("timestamp") - hour,
+                fluorescence=pl.col("fluorescence") / 2,
+            ),
+            stage2,
+        ]
+    )
+    monkeypatch.setattr(Experiment, "filter_data_polars", property(lambda self: data))
+
+    (ax,) = exp.plot_over_time(
+        "Sample .*",
+        stages=2,
+        process=NormToMeanPerWell(stage=1),
+        temperatures=False,
+        stage_lines=False,
+        annotate_events=False,
+        legend=False,
+    )
+    lines = [line.get_ydata() for line in ax.get_lines()]
+    plt.close(ax.figure)
+    assert sum(len(y) for y in lines) == len(stage2.filter(pl.col("sample").str.starts_with("Sample ")))
+    # Each well is divided by its stage 1 mean, which is half its stage 2 mean.
+    assert np.allclose([np.mean(y) for y in lines], 2.0)
 
 
 def test_plots(exp: Experiment) -> None:
@@ -413,3 +519,80 @@ def test_plot_over_time_accepts_given_axes(exp: Experiment) -> None:
     assert len(exp.plot_over_time(ax=list(axs))) == 2
     assert len(exp.plot_over_time(ax=axs)) == 2
     assert len(exp.plot_over_time(ax=axs[0], temperatures=False)) == 1
+
+
+def _exp_with_log(events: bytes) -> Experiment:
+    """An experiment whose message log holds only the given Drawer/Cover events."""
+    exp = Experiment("log-test")
+    log = b'Run 100.0 Starting "log-test"\nRun 101.0 Stage PRERUN\n' + events + b"Run 200.0 Stage 1\n"
+    (Path(exp._dir_eds) / "messages.log").write_bytes(log)
+    exp._update_from_log()
+    exp._clear_cache()
+    return exp
+
+
+def test_open_ranges_are_open_intervals() -> None:
+    """The drawer is open between "Opening" and "Closed", as the cover is between
+    "Raising" and "Lowered"."""
+    import polars as pl
+
+    exp = _exp_with_log(
+        b"Debug 110.0 Drawer Opening\n"
+        b"Debug 112.0 Drawer Open\n"
+        b"Debug 120.0 Drawer Closing\n"
+        b"Debug 125.0 Drawer Closed\n"
+        b"Debug 130.0 Cover Raising\n"
+        b"Debug 132.0 Cover Raised\n"
+        b"Debug 140.0 Cover Lowering\n"
+        b"Debug 145.0 Cover Lowered\n"
+    )
+    ranges = exp._open_ranges()
+
+    drawer = ranges.filter(pl.col("type") == "Drawer")
+    assert len(drawer) == 1
+    assert (drawer["close_time"][0] - drawer["open_time"][0]).total_seconds() == 15
+
+    cover = ranges.filter(pl.col("type") == "Cover")
+    assert len(cover) == 1
+    assert (cover["close_time"][0] - cover["open_time"][0]).total_seconds() == 15
+
+
+def test_open_ranges_unclosed_ends() -> None:
+    """A range with no start or no end in the log keeps a null on that side."""
+    still_open = _exp_with_log(b"Debug 110.0 Drawer Opening\n")._open_ranges()
+    assert len(still_open) == 1
+    assert still_open["open_time"][0] is not None
+    assert still_open["close_time"][0] is None
+
+    open_at_start = _exp_with_log(b"Debug 125.0 Drawer Closed\n")._open_ranges()
+    assert len(open_at_start) == 1
+    assert open_at_start["open_time"][0] is None
+    assert open_at_start["close_time"][0] is not None
+
+
+def test_events_time_columns_are_numbers() -> None:
+    """`seconds` and `hours` should be numbers in those units, not Durations."""
+    import polars as pl
+
+    exp = Experiment.from_file(_TESTS_DIR / "mid-run.eds")
+    events = exp.events
+
+    assert events.schema["seconds"] == pl.Float64
+    assert events.schema["hours"] == pl.Float64
+
+    raising = events.filter(pl.col("message") == "Raising").row(0, named=True)
+    assert round(raising["seconds"], 3) == -191.447
+    assert round(raising["hours"], 8) == round(-191.447 / 3600, 8)
+
+
+def test_events_time_columns_without_active_start() -> None:
+    """The columns exist even when there is no time to measure from."""
+    import polars as pl
+
+    exp = _exp_with_log(b"Debug 110.0 Drawer Opening\n")
+    exp.activestarttime = None
+    exp._clear_cache()
+
+    events = exp.events
+    assert events.schema["seconds"] == pl.Float64
+    assert events["seconds"].null_count() == len(events)

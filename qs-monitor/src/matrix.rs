@@ -1,5 +1,7 @@
-use crate::MachineConfig;
-use dashmap::DashMap;
+use crate::config::connect_direct;
+use crate::delivery::{MatrixOutput, Outbox};
+use crate::{Connections, MachineConfig};
+
 use futures::StreamExt;
 use log::{debug, error, info, warn};
 use matrix_sdk::{
@@ -21,46 +23,40 @@ use matrix_sdk::{
         },
     },
 };
+use qslib::com_ext::QSConnectionExt;
+use qslib::server_api::{CapabilitiesDto, InstrumentStatusDto, RunStatusDto, RunningProtocolDto};
+use qslib::server_client::ServerClient;
 use qslib::{
-    com::{CommandError, QSConnection, SendCommandError},
+    com::{CommandError, ConnectionError, QSConnection, SendCommandError},
     commands::{
-        AccessLevel, CommandBuilder, PossibleRunProgress, PowerStatus, QuickStatusQuery,
-        ReceiveOkResponseError,
+        AccessLevel, CommandBuilder, PossibleRunProgress, PowerStatus, QuickStatus,
+        QuickStatusQuery, ReceiveOkResponseError,
     },
-    parser::{ErrorResponse, LogMessage},
+    parser::{ErrorResponse, OkResponse},
 };
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
 use thiserror::Error;
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_util::sync::CancellationToken;
 
-/// The data needed to re-build a client.
+mod render;
+
+use render::{
+    command_help_bodies, format_duration_secs, get_commands_list, parse_server_protocol,
+    quick_status_bodies, render_protocol, status_list_bodies, text_message_bodies,
+};
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ClientSession {
-    /// The URL of the homeserver of the user.
     homeserver: String,
-
-    /// The path of the database.
     db_path: PathBuf,
-
-    /// The passphrase of the database.
     passphrase: String,
 }
 
-/// The full session to persist.
 #[derive(Debug, Serialize, Deserialize)]
 struct FullSession {
-    /// The data to re-build the client.
     client_session: ClientSession,
-
-    /// The Matrix user session.
     user_session: MatrixSession,
-
-    /// The latest sync token.
-    ///
-    /// It is only needed to persist it when using `Client::sync_once()` and we
-    /// want to make our syncs faster by not receiving all the initial sync
-    /// again.
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_token: Option<String>,
 }
@@ -70,667 +66,543 @@ pub struct MatrixSettings {
     pub password: String,
     pub user: String,
     pub rooms: Vec<String>,
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
     pub host: String,
     pub session_file: PathBuf,
     pub allow_verification: bool,
     pub allow_commands: bool,
     pub allow_control: bool,
+    #[serde(default)]
+    pub allow_raw_commands: bool,
 }
 
-fn get_commands_list() -> String {
-    "<b>Available commands:</b><ul>\
-    <li><code>!status [machine]</code> - Show status of machine(s)</li>\
-    <li><code>!protocol &lt;machine&gt;</code> - Show currently running protocol</li>\
-    <li><code>!command &lt;machine&gt; &lt;command&gt;</code> - Send a command to a machine</li>\
-    <li><code>!close &lt;machine&gt;</code> - Close drawer and lower cover (requires control)</li>\
-    <li><code>!open &lt;machine&gt;</code> - Open drawer (requires control)</li>\
-    <li><code>!abort &lt;machine&gt;</code> - Abort current run (requires control)</li>\
-    <li><code>!stop &lt;machine&gt;</code> - Stop current run (requires control)</li>\
-    <li><code>!power &lt;machine&gt; [on|off]</code> - Show or set machine power (control required for on/off)</li>\
-    <li><code>!help [command]</code> - Show this help or detailed help for a command</li>\
-    </ul>Use <code>!help &lt;command&gt;</code> for detailed documentation."
-        .to_string()
+/// How a Matrix command reaches a machine: its open direct connection, or its
+/// qslib-server.
+enum Target {
+    Direct {
+        connection: Arc<QSConnection>,
+        host: String,
+    },
+    Server(ServerClient),
 }
 
-fn get_command_help(command: &str) -> String {
-    match command.to_lowercase().as_str() {
-        "status" => {
-            "<b>!status [machine]</b><br>\
-            Shows the status of one or all machines.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            • <code>!status</code> - Show status of all machines<br>\
-            • <code>!status &lt;machine&gt;</code> - Show status of a specific machine<br>\
-            <br>\
-            <b>Information shown:</b><br>\
-            • Power status (on/off)<br>\
-            • Cover heat status and temperature<br>\
-            • Current run progress (if running) or idle status".to_string()
+fn find_machine(qs: &Connections, all_machines: &[MachineConfig], name: &str) -> Option<Target> {
+    if let Some(entry) = qs.get(name) {
+        let (connection, config) = entry.value();
+        return Some(Target::Direct {
+            connection: connection.clone(),
+            host: config.host.clone(),
+        });
+    }
+    all_machines
+        .iter()
+        .find(|machine| machine.name == name)?
+        .server_client()
+        .map(Target::Server)
+}
+
+async fn direct_controller(host: &str) -> Result<QSConnection, MatrixError> {
+    let connection = connect_direct(host).await?;
+    if let Err(error) = connection.set_access_level(AccessLevel::Controller).await {
+        connection.close().await;
+        return Err(error.into());
+    }
+    Ok(connection)
+}
+
+/// Sends one command over a new Controller connection.
+async fn direct_command(host: &str, command: impl CommandBuilder) -> Result<OkResponse, String> {
+    let connection = direct_controller(host)
+        .await
+        .map_err(|error| error.to_string())?;
+    let result = async {
+        let mut response = connection.send_command(command).await?;
+        Ok::<_, MatrixError>(response.get_response().await?)
+    }
+    .await;
+    connection.close().await;
+    result
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+async fn direct_quick_status(conn: &QSConnection) -> Result<QuickStatus, String> {
+    QuickStatusQuery
+        .send(conn)
+        .await
+        .map_err(|error| error.to_string())?
+        .receive_response()
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+async fn direct_status_text(conn: &QSConnection) -> Result<String, String> {
+    let status = direct_quick_status(conn).await?;
+    let run = match status.runprogress {
+        PossibleRunProgress::Running(p) => {
+            let mut s = if p.reports_no_stage() {
+                format!("running {} (no stage reported)", p.run_title)
+            } else {
+                format!(
+                    "running {} (stage {}, cycle {}, step {})",
+                    p.run_title, p.stage, p.cycle, p.step
+                )
+            };
+            if let Ok(Some(secs)) = conn.get_run_remaining_time().await {
+                s.push_str(&format!(", ~{} remaining", format_duration_secs(secs)));
+            }
+            s.push('.');
+            s
         }
-        "command" => {
-            "<b>!command &lt;machine&gt; &lt;command&gt;</b><br>\
-            Sends a raw command to the specified machine and returns the response.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            <code>!command &lt;machine&gt; &lt;command&gt;</code><br>\
-            <br>\
-            <b>Example:</b><br>\
-            <code>!command qs1 GETRUNINFO</code><br>\
-            <br>\
-            The command is parsed and sent to the machine. The access level is temporarily \
-            elevated to Controller for the command execution.".to_string()
+        PossibleRunProgress::NotRunning(_) => "idle.".to_string(),
+    };
+    let power = match status.power {
+        PowerStatus::On => "on",
+        PowerStatus::Off => "off",
+    };
+    let cover = if status.cover.on && status.power == PowerStatus::On {
+        format!("cover heat on at {:.1}°C", status.cover.temperature)
+    } else {
+        "cover heat off".to_string()
+    };
+    Ok(format!("power {power}, {cover}, {run}"))
+}
+
+async fn server_status_text(server: &ServerClient) -> Result<String, String> {
+    let status = server
+        .instrument_status::<InstrumentStatusDto>()
+        .await
+        .map_err(|error| error.to_string())?;
+    let run = if status.run.state.eq_ignore_ascii_case("idle") || status.run.name == "-" {
+        "idle".to_string()
+    } else {
+        let mut run = format!(
+            "running {} (stage {}, cycle {}, step {})",
+            status.run.name, status.run.stage_name, status.run.cycle, status.run.step
+        );
+        if let Some(seconds) = status.run.remaining_time_s {
+            run.push_str(&format!(", ~{} remaining", format_duration_secs(seconds)));
         }
-        "close" => {
-            "<b>!close &lt;machine&gt;</b><br>\
-            Closes the drawer and lowers the cover on the specified machine.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            <code>!close &lt;machine&gt;</code><br>\
-            <br>\
-            <b>Note:</b> This command requires control permissions to be enabled.".to_string()
-        }
-        "open" => {
-            "<b>!open &lt;machine&gt;</b><br>\
-            Opens the drawer on the specified machine.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            <code>!open &lt;machine&gt;</code><br>\
-            <br>\
-            <b>Note:</b> This command requires control permissions to be enabled.".to_string()
-        }
-        "abort" => {
-            "<b>!abort &lt;machine&gt;</b><br>\
-            Aborts the currently running experiment on the specified machine.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            <code>!abort &lt;machine&gt;</code><br>\
-            <br>\
-            <b>Note:</b> This command requires control permissions to be enabled. \
-            The access level is temporarily elevated to Controller for the operation.".to_string()
-        }
-        "stop" => {
-            "<b>!stop &lt;machine&gt;</b><br>\
-            Stops the currently running experiment on the specified machine.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            <code>!stop &lt;machine&gt;</code><br>\
-            <br>\
-            <b>Note:</b> This command requires control permissions to be enabled. \
-            The access level is temporarily elevated to Controller for the operation.".to_string()
-        }
-        "protocol" => {
-            "<b>!protocol &lt;machine&gt;</b><br>\
-            Shows the currently running protocol for the specified machine.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            <code>!protocol &lt;machine&gt;</code><br>\
-            <br>\
-            <b>Example:</b><br>\
-            <code>!protocol qs1</code><br>\
-            <br>\
-            Displays the protocol name, volume, run mode, and stage structure.".to_string()
-        }
-        "power" => {
-            "<b>!power &lt;machine&gt; [on|off]</b><br>\
-            Shows or controls the machine's operational power (lamp, temperature control, etc.).<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            • <code>!power &lt;machine&gt;</code> - Show current power status<br>\
-            • <code>!power &lt;machine&gt; on</code> - Turn power on<br>\
-            • <code>!power &lt;machine&gt; off</code> - Turn power off<br>\
-            <br>\
-            <b>Examples:</b><br>\
-            <code>!power qs1</code> - Check power status<br>\
-            <code>!power qs1 on</code> - Turn power on<br>\
-            <code>!power qs1 off</code> - Turn power off<br>\
-            <br>\
-            <b>Note:</b> Changing power (on/off) requires control permissions to be enabled. \
-            Turning power off does not turn off the machine itself, just powers down the lamp and \
-            temperature control systems. It will do so even if there is currently a run. \
-            The access level is temporarily elevated to Controller for the operation.".to_string()
-        }
-        "help" => {
-            "<b>!help [command]</b><br>\
-            Shows help information for commands.<br>\
-            <br>\
-            <b>Usage:</b><br>\
-            • <code>!help</code> - Show list of all available commands<br>\
-            • <code>!help &lt;command&gt;</code> - Show detailed documentation for a specific command<br>\
-            <br>\
-            <b>Example:</b><br>\
-            <code>!help status</code>".to_string()
-        }
-        _ => {
-            format!(
-                "Unknown command: <code>{}</code><br>\
-                Use <code>!help</code> to see available commands.",
-                command
-            )
+        run
+    };
+    Ok(format!(
+        "power {}, cover {} at {:.1}°C, {}.",
+        if status.power_enabled { "on" } else { "off" },
+        status.cover,
+        status.cover_temperature_c,
+        run
+    ))
+}
+
+fn idempotency_key(action: &str, machine: &str) -> String {
+    format!(
+        "qs-monitor-{action}-{machine}-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RunAction {
+    Abort,
+    Stop,
+}
+
+impl RunAction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Abort => "abort",
+            Self::Stop => "stop",
         }
     }
+}
+
+async fn run_action(target: &Target, machine: &str, action: RunAction) -> Result<String, String> {
+    let (done, failed) = match action {
+        RunAction::Abort => ("Run aborted", "Error aborting run"),
+        RunAction::Stop => (
+            "Run will stop at the end of the current cycle",
+            "Error stopping run",
+        ),
+    };
+    let result = match target {
+        Target::Direct { host, .. } => {
+            async {
+                let connection = direct_controller(host)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let response = match action {
+                    RunAction::Abort => connection.abort_current_run().await,
+                    RunAction::Stop => connection.stop_current_run().await,
+                };
+                connection.close().await;
+                response
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())
+            }
+            .await
+        }
+        Target::Server(server) => server_run_action(server, machine, action.name()).await,
+    };
+    result
+        .map(|()| done.to_string())
+        .map_err(|error| format!("{failed}: {error}"))
+}
+
+async fn server_run_action(
+    server: &ServerClient,
+    machine: &str,
+    action: &str,
+) -> Result<(), String> {
+    let run = server
+        .current_run::<RunStatusDto>()
+        .await
+        .map_err(|error| error.to_string())?;
+    if run.name == "-" || run.state.eq_ignore_ascii_case("idle") {
+        return Err("there is no current run".to_string());
+    }
+    let operation = server
+        .run_action(&run.name, action, &idempotency_key(action, machine))
+        .await
+        .map_err(|error| error.to_string())?;
+    server
+        .wait_operation_record(&operation, Duration::from_secs(35))
+        .await
+        .map(|_operation| ())
+        .map_err(|error| error.to_string())
+}
+
+async fn close_drawer(target: &Target) -> Result<String, String> {
+    match target {
+        Target::Direct { host, .. } => {
+            direct_command(host, "CLOSE")
+                .await
+                .map_err(|error| format!("Error closing drawer: {error}"))?;
+            direct_command(host, "COVerDOWN")
+                .await
+                .map_err(|error| format!("Drawer closed, but error lowering cover: {error}"))?;
+        }
+        Target::Server(server) => server
+            .set_drawer("closed", true, true)
+            .await
+            .map_err(|error| format!("Error closing drawer: {error}"))?,
+    }
+    Ok("Drawer closed and cover lowered".to_string())
+}
+
+async fn open_drawer(target: &Target) -> Result<String, String> {
+    match target {
+        Target::Direct { host, .. } => direct_command(host, "OPEN").await.map(|_| ()),
+        Target::Server(server) => server
+            .set_drawer("open", false, true)
+            .await
+            .map_err(|error| error.to_string()),
+    }
+    .map(|()| "Drawer opened".to_string())
+    .map_err(|error| format!("Error opening drawer: {error}"))
+}
+
+async fn raw_command(
+    target: &Target,
+    command: qslib::parser::Command,
+    text: &str,
+) -> Result<String, String> {
+    match target {
+        Target::Direct { host, .. } => direct_command(host, command)
+            .await
+            .map(|response| response.to_string()),
+        Target::Server(server) => match server.capabilities::<CapabilitiesDto>().await {
+            Ok(capabilities) if capabilities.raw_scpi => server
+                .raw_scpi(text, None, None)
+                .await
+                .map_err(|error| error.to_string()),
+            Ok(_) => {
+                return Err(
+                    "Arbitrary commands require raw SCPI to be enabled on qslib-server".to_string(),
+                );
+            }
+            Err(error) => Err(error.to_string()),
+        },
+    }
+    .map_err(|error| format!("Error: {error}"))
+}
+
+async fn power(
+    target: &Target,
+    machine: &str,
+    action: Option<&str>,
+    allow_control: bool,
+) -> Result<String, String> {
+    match action {
+        None => {
+            let status = match target {
+                Target::Direct { connection, .. } => {
+                    async {
+                        let response = connection
+                            .send_command("POW?")
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .get_response()
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .map_err(|error| error.to_string())?;
+                        Ok::<_, String>(response.to_string())
+                    }
+                    .await
+                }
+                Target::Server(server) => server
+                    .instrument_status::<InstrumentStatusDto>()
+                    .await
+                    .map(|status| if status.power_enabled { "on" } else { "off" }.to_string())
+                    .map_err(|error| error.to_string()),
+            };
+            status
+                .map(|status| format!("Power status for {machine}: {status}"))
+                .map_err(|error| format!("Error getting power status: {error}"))
+        }
+        Some(action @ ("on" | "off")) => {
+            if !allow_control {
+                return Err(CONTROL_DISABLED.to_string());
+            }
+            match target {
+                Target::Direct { host, .. } => direct_command(host, format!("POW {action}"))
+                    .await
+                    .map(|_| ()),
+                Target::Server(server) => server
+                    .set_power(action == "on")
+                    .await
+                    .map_err(|error| error.to_string()),
+            }
+            .map(|()| format!("Power turned {action} for {machine}"))
+            .map_err(|error| format!("Error changing power: {error}"))
+        }
+        Some(invalid) => Err(format!(
+            "Invalid power action: {invalid}. Use 'on' or 'off'"
+        )),
+    }
+}
+
+async fn protocol(target: &Target) -> Result<(String, String), String> {
+    let (protocol, stage, step, cycle) = match target {
+        Target::Direct { connection, .. } => {
+            let protocol = connection
+                .get_running_protocol()
+                .await
+                .map_err(|error| error.to_string())?;
+            let (stage, step, cycle) = current_run_position(connection).await;
+            (protocol, stage, step, cycle)
+        }
+        Target::Server(server) => {
+            let run = server
+                .current_run::<RunStatusDto>()
+                .await
+                .map_err(|error| error.to_string())?;
+            if run.name == "-" || run.state.eq_ignore_ascii_case("idle") {
+                return Err("there is no current run".to_string());
+            }
+            let running_protocol = server
+                .running_protocol::<RunningProtocolDto>()
+                .await
+                .map_err(|error| error.to_string())?;
+            (
+                parse_server_protocol(&running_protocol.scpi)?,
+                (run.stage > 0).then_some(run.stage),
+                (run.step > 0).then_some(run.step),
+                (run.cycle > 0).then_some(run.cycle),
+            )
+        }
+    };
+    Ok(render_protocol(&protocol, stage, step, cycle))
+}
+
+const CONTROL_DISABLED: &str = "Control commands are not allowed";
+
+async fn reply(room: &Room, result: Result<String, String>) -> Result<(), MatrixError> {
+    match result {
+        Ok(text) => send_matrix_message(room, &text, false).await?,
+        Err(text) => send_matrix_message(room, &text, true).await?,
+    }
+    Ok(())
 }
 
 async fn handle_message(
     event: OriginalSyncRoomMessageEvent,
     room: Room,
-    qs: &Arc<DashMap<String, (Arc<QSConnection>, MachineConfig)>>,
+    qs: &Connections,
     settings: &MatrixSettings,
     all_machines: &[MachineConfig],
 ) -> Result<(), MatrixError> {
-    let msg = event.content.body().to_lowercase();
-    debug!("Received message: {}", msg);
+    if !message_authorized(settings, room.room_id().as_str(), event.sender.as_str()) {
+        warn!(
+            "Ignoring Matrix command from {} in {}",
+            event.sender,
+            room.room_id()
+        );
+        return Ok(());
+    }
+    let message = event.content.body();
+    debug!("Received message: {}", message);
 
-    let mut parts = msg.split_whitespace();
-    let command = parts.next().unwrap_or("");
+    let mut parts = message.split_whitespace();
+    let command = parts.next().unwrap_or("").to_ascii_lowercase();
 
-    match command {
-        "!status" => {
-            let machine = parts.next();
-            match machine {
-                Some(m) => match qs.get(m) {
-                    Some(x) => {
-                        let (conn, _) = x.value();
-                        let mut v = match QuickStatusQuery.send(conn).await {
-                            Ok(v) => v,
-                            Err(e) => {
-                                error!("error getting status: {}", e);
-                                send_matrix_message(
-                                    &room,
-                                    &format!("error getting status: {}", e),
-                                    true,
-                                )
-                                .await?;
-                                return Ok(());
-                            }
-                        };
-                        let v = match v.receive_response().await {
-                            Ok(v) => v,
-                            Err(e) => {
-                                error!("error getting status: {}", e);
-                                send_matrix_message(
-                                    &room,
-                                    &format!("error getting status: {}", e),
-                                    true,
-                                )
-                                .await?;
-                                return Ok(());
-                            }
-                        };
-                        match v {
-                            Ok(v) => send_matrix_message(&room, &v.to_html(), false).await?,
-                            Err(e) => error!("Error getting status: {}", e),
-                        }
-                    }
-                    None => {
-                        error!("Machine {} not found", m);
-                        send_matrix_message(&room, &format!("Machine {} not found", m), true)
-                            .await?;
-                    }
-                },
-                None => {
-                    // Get all configured machine names, sorted
-                    let mut all_machine_names: Vec<_> =
-                        all_machines.iter().map(|m| m.name.clone()).collect();
-                    all_machine_names.sort();
+    match command.as_str() {
+        "!status" if parts.clone().next().is_none() => {
+            let mut all_machine_names: Vec<_> =
+                all_machines.iter().map(|m| m.name.clone()).collect();
+            all_machine_names.sort();
 
-                    let mut statuses = "<ul>".to_string();
-                    for machine_name in all_machine_names {
-                        statuses.push_str(&format!("<li><span>{}</span>: ", machine_name));
-
-                        match qs.get(&machine_name) {
-                            Some(item) => {
-                                let (conn, _) = item.value();
-                                let mut v = match QuickStatusQuery.send(conn).await {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        error!("error getting status: {}", e);
-                                        statuses.push_str(&format!(
-                                            "<span style='color: red;'>error getting status: {}.</span>",
-                                            e
-                                        ));
-                                        statuses.push_str("</li>");
-                                        continue;
-                                    }
-                                };
-
-                                let v = match v.receive_response().await {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        error!("error getting status: {}", e);
-                                        statuses.push_str(&format!(
-                                            "<span style='color: red;'>error getting status: {}.</span>",
-                                            e
-                                        ));
-                                        statuses.push_str("</li>");
-                                        continue;
-                                    }
-                                };
-                                match v {
-                                    Ok(v) => {
-                                        let runmsg = match v.runprogress {
-                                            PossibleRunProgress::Running(p) => format!(
-                                                "running {} (stage {}, cycle {}, step {}).",
-                                                p.run_title, p.stage, p.cycle, p.step
-                                            ),
-                                            PossibleRunProgress::NotRunning(_) => {
-                                                "idle.".to_string()
-                                            }
-                                        };
-                                        statuses.push_str("power ");
-                                        match v.power {
-                                            PowerStatus::On => statuses.push_str("on"),
-                                            PowerStatus::Off => statuses.push_str("off"),
-                                        };
-                                        match v.cover.on && v.power == PowerStatus::On {
-                                            true => statuses.push_str(&format!(
-                                                ", cover heat on at {:.1}°C",
-                                                v.cover.temperature
-                                            )),
-                                            false => statuses.push_str(", cover heat off"),
-                                        };
-                                        statuses.push_str(&format!(", {}", runmsg));
-                                    }
-                                    Err(e) => {
-                                        error!("error getting status: {}", e);
-                                        statuses.push_str(&format!(
-                                            "<span style='color: red;'>error getting status: {}.</span>",
-                                            e
-                                        ));
-                                    }
-                                }
-                            }
-                            None => {
-                                statuses
-                                    .push_str("<span style='color: orange;'>not connected.</span>");
-                            }
-                        }
-                        statuses.push_str("</li>");
+            let mut statuses = Vec::with_capacity(all_machine_names.len());
+            for machine_name in all_machine_names {
+                let status = match find_machine(qs, all_machines, &machine_name) {
+                    Some(Target::Direct { connection, .. }) => {
+                        direct_status_text(&connection).await
                     }
-                    statuses.push_str("</ul>");
-                    send_matrix_message(&room, &statuses, false).await?;
-                }
+                    Some(Target::Server(server)) => server_status_text(&server).await,
+                    None => Ok("not connected.".to_string()),
+                };
+                let status = status.unwrap_or_else(|error| {
+                    error!("error getting status: {error}");
+                    format!("error getting status: {error}.")
+                });
+                statuses.push((machine_name, status));
             }
-            Ok(())
-        }
-        "!command" => {
-            let machine = parts.next().unwrap_or("");
-            let commandstring = parts.collect::<Vec<&str>>().join(" ");
-
-            let command = match qslib::parser::Command::parse(&mut commandstring.as_bytes()) {
-                Ok(c) => c,
-                Err(e) => {
-                    error!("Error parsing command: {}", e);
-                    return Ok(());
-                }
-            };
-
-            match qs.get(machine) {
-                Some(x) => {
-                    let (conn, _) = x.value();
-                    conn.set_access_level(AccessLevel::Controller).await?;
-                    let response = conn.send_command(command).await?.get_response().await?;
-                    match response {
-                        Ok(response) => {
-                            send_matrix_message(&room, &response.to_string(), false).await?
-                        }
-                        Err(e) => {
-                            send_matrix_message(&room, &format!("Error: {}", e), true).await?
-                        }
-                    }
-                    conn.set_access_level(AccessLevel::Observer).await?;
-                }
-                None => error!("Machine {} not found", machine),
-            }
-
-            Ok(())
-        }
-        "!close" => {
-            if !settings.allow_control {
-                error!("Control commands not allowed");
-                return Ok(());
-            }
-            let machine = parts.next().unwrap_or("");
-            match qs.get(machine) {
-                Some(x) => {
-                    let (conn, _) = x.value();
-                    // Close drawer
-                    match conn.send_command("CLOSE").await?.get_response().await? {
-                        Ok(_) => (),
-                        Err(e) => {
-                            error!("Error closing drawer: {}", e);
-                            return Ok(());
-                        }
-                    }
-                    // Lower cover
-                    match conn.send_command("COVerDOWN").await?.get_response().await? {
-                        Ok(_) => (),
-                        Err(e) => {
-                            error!("Drawer closed, but error lowering cover: {}", e);
-                            return Ok(());
-                        }
-                    }
-                    send_matrix_message(&room, "Drawer closed and cover lowered", false).await?;
-                }
-                None => error!("Machine {} not found", machine),
-            }
-            Ok(())
-        }
-        "!open" => {
-            if !settings.allow_control {
-                error!("Control commands not allowed");
-                return Ok(());
-            }
-            let machine = parts.next().unwrap_or("");
-            match qs.get(machine) {
-                Some(x) => {
-                    let (conn, _) = x.value();
-                    match conn.send_command("OPEN").await?.get_response().await? {
-                        Ok(_) => (),
-                        Err(e) => {
-                            error!("Error opening drawer: {}", e);
-                            return Ok(());
-                        }
-                    }
-                    send_matrix_message(&room, "Drawer opened", false).await?;
-                }
-                None => error!("Machine {} not found", machine),
-            }
-            Ok(())
-        }
-        "!abort" => {
-            if !settings.allow_control {
-                error!("Control commands not allowed");
-                return Ok(());
-            }
-            let machine = parts.next().unwrap_or("");
-            match qs.get(machine) {
-                Some(x) => {
-                    let (conn, _) = x.value();
-                    conn.set_access_level(AccessLevel::Controller).await?;
-                    let response = conn.abort_current_run().await?;
-                    conn.set_access_level(AccessLevel::Observer).await?;
-                    match response {
-                        Ok(_) => {
-                            send_matrix_message(&room, "Run aborted", false).await?;
-                        }
-                        Err(e) => {
-                            send_matrix_message(&room, &format!("Error aborting run: {}", e), true)
-                                .await?;
-                        }
-                    }
-                }
-                None => {
-                    error!("Machine {} not found", machine);
-                    send_matrix_message(&room, &format!("Machine {} not found", machine), true)
-                        .await?;
-                }
-            }
-            Ok(())
-        }
-        "!stop" => {
-            if !settings.allow_control {
-                error!("Control commands not allowed");
-                return Ok(());
-            }
-            let machine = parts.next().unwrap_or("");
-            match qs.get(machine) {
-                Some(x) => {
-                    let (conn, _) = x.value();
-                    conn.set_access_level(AccessLevel::Controller).await?;
-                    let response = conn.stop_current_run().await?;
-                    conn.set_access_level(AccessLevel::Observer).await?;
-                    match response {
-                        Ok(_) => {
-                            send_matrix_message(&room, "Run stopped", false).await?;
-                        }
-                        Err(e) => {
-                            send_matrix_message(&room, &format!("Error stopping run: {}", e), true)
-                                .await?;
-                        }
-                    }
-                }
-                None => {
-                    error!("Machine {} not found", machine);
-                    send_matrix_message(&room, &format!("Machine {} not found", machine), true)
-                        .await?;
-                }
-            }
-            Ok(())
-        }
-        "!power" => {
-            let machine = parts.next().unwrap_or("");
-            let action = parts.next();
-
-            match qs.get(machine) {
-                Some(x) => {
-                    let (conn, _) = x.value();
-                    match action {
-                        None => {
-                            // Query power status
-                            let response = conn.send_command("POW?").await?.get_response().await?;
-                            match response {
-                                Ok(resp) => {
-                                    send_matrix_message(
-                                        &room,
-                                        &format!("Power status for {}: {}", machine, resp),
-                                        false,
-                                    )
-                                    .await?;
-                                }
-                                Err(e) => {
-                                    send_matrix_message(
-                                        &room,
-                                        &format!("Error getting power status: {}", e),
-                                        true,
-                                    )
-                                    .await?;
-                                }
-                            }
-                        }
-                        Some("on") | Some("off") => {
-                            if !settings.allow_control {
-                                error!("Control commands not allowed");
-                                send_matrix_message(
-                                    &room,
-                                    "Control commands are not allowed",
-                                    true,
-                                )
-                                .await?;
-                                return Ok(());
-                            }
-                            conn.set_access_level(AccessLevel::Controller).await?;
-                            let response = conn
-                                .send_command(format!("POW {}", action.unwrap()))
-                                .await?
-                                .get_response()
-                                .await?;
-                            conn.set_access_level(AccessLevel::Observer).await?;
-                            match response {
-                                Ok(_) => {
-                                    send_matrix_message(
-                                        &room,
-                                        &format!(
-                                            "Power turned {} for {}",
-                                            action.unwrap(),
-                                            machine
-                                        ),
-                                        false,
-                                    )
-                                    .await?;
-                                }
-                                Err(e) => {
-                                    send_matrix_message(
-                                        &room,
-                                        &format!("Error changing power: {}", e),
-                                        true,
-                                    )
-                                    .await?;
-                                }
-                            }
-                        }
-                        Some(invalid) => {
-                            send_matrix_message(
-                                &room,
-                                &format!("Invalid power action: {}. Use 'on' or 'off'", invalid),
-                                true,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-                None => {
-                    error!("Machine {} not found", machine);
-                    send_matrix_message(&room, &format!("Machine {} not found", machine), true)
-                        .await?;
-                }
-            }
-            Ok(())
-        }
-        "!protocol" => {
-            let machine = match parts.next() {
-                Some(m) => m,
-                None => {
-                    error!("No machine specified");
-                    send_matrix_message(&room, "No machine specified", true).await?;
-                    return Ok(());
-                }
-            };
-            match qs.get(machine) {
-                Some(x) => {
-                    let (conn, _) = x.value();
-                    match conn.get_running_protocol().await {
-                        Ok(protocol) => {
-                            let mut output = format!(
-                                "<b>Protocol: {}</b><br>\
-                                Volume: {} µL<br>\
-                                Run Mode: {}<br>",
-                                protocol.name, protocol.volume, protocol.runmode
-                            );
-                            if !protocol.filters.is_empty() {
-                                output.push_str(&format!(
-                                    "Default Filters: {}<br>",
-                                    protocol.filters.join(", ")
-                                ));
-                            }
-                            output.push_str("<br><b>Stages:</b><br>");
-                            for (i, stage) in protocol.stages.iter().enumerate() {
-                                output.push_str(&format!(
-                                    "Stage {}: {} (repeat: {})<br>",
-                                    i + 1,
-                                    stage.label.as_ref().unwrap_or(&format!("Stage {}", i + 1)),
-                                    stage.repeat
-                                ));
-                                for (j, stage_step) in stage.steps.iter().enumerate() {
-                                    match stage_step {
-                                        qslib::protocol::StageStep::Standard(step) => {
-                                            let temp_str = if step.temperature.len() == 6
-                                                && step
-                                                    .temperature
-                                                    .iter()
-                                                    .all(|&t| t == step.temperature[0])
-                                            {
-                                                format!("{}°C", step.temperature[0])
-                                            } else {
-                                                format!("{:?}°C", step.temperature)
-                                            };
-                                            output.push_str(&format!(
-                                                "  Step {}: {}s at {}",
-                                                j + 1,
-                                                step.time,
-                                                temp_str
-                                            ));
-                                            if step.collect == Some(true) {
-                                                output.push_str(" (collect)");
-                                            }
-                                            output.push_str("<br>");
-                                        }
-                                        qslib::protocol::StageStep::Custom(_) => {
-                                            output.push_str(&format!(
-                                                "  Step {}: (custom SCPI)<br>",
-                                                j + 1
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            send_matrix_message(&room, &output, false).await?;
-                        }
-                        Err(e) => {
-                            error!("Error getting protocol: {}", e);
-                            send_matrix_message(
-                                &room,
-                                &format!("Error getting protocol: {}", e),
-                                true,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-                None => {
-                    error!("Machine {} not found", machine);
-                    send_matrix_message(&room, &format!("Machine {} not found.", machine), true)
-                        .await?;
-                }
-            }
-            Ok(())
+            let (plain, html) = status_list_bodies(&statuses);
+            send_matrix_message_with_plain(&room, &plain, &html, false).await?;
+            return Ok(());
         }
         "!help" => {
-            let command_name = parts.next();
-            match command_name {
+            match parts.next() {
                 Some(cmd) => {
                     let cmd = cmd.strip_prefix('!').unwrap_or(cmd);
-                    let help_text = get_command_help(cmd);
-                    send_matrix_message(&room, &help_text, false).await?;
+                    let (plain, html) = command_help_bodies(cmd);
+                    send_matrix_message_with_plain(&room, &plain, &html, false).await?;
                 }
                 None => {
                     let help_text = get_commands_list();
-                    send_matrix_message(&room, &help_text, false).await?;
+                    send_matrix_message_with_plain(&room, &help_text, &help_text, false).await?;
                 }
             }
-            Ok(())
+            return Ok(());
         }
-        m if m.starts_with("!") => {
+        "!status" | "!command" | "!close" | "!open" | "!abort" | "!stop" | "!power"
+        | "!protocol" => {}
+        m if m.starts_with('!') => {
             error!("Unknown command: {} from {}", m, event.sender);
             send_matrix_message(&room, &format!("Unknown command: {}", m), true).await?;
-            Ok(())
+            return Ok(());
         }
-        _ => Ok(()),
+        _ => return Ok(()),
     }
+
+    let control = matches!(
+        command.as_str(),
+        "!command" | "!close" | "!open" | "!abort" | "!stop"
+    );
+    if control && !settings.allow_control {
+        return reply(&room, Err(CONTROL_DISABLED.to_string())).await;
+    }
+    if command == "!command" && !settings.allow_raw_commands {
+        return reply(
+            &room,
+            Err("Raw instrument commands are disabled".to_string()),
+        )
+        .await;
+    }
+
+    let Some(machine) = parts.next() else {
+        return reply(&room, Err("No machine specified".to_string())).await;
+    };
+    let Some(target) = find_machine(qs, all_machines, machine) else {
+        error!("Machine {} not found", machine);
+        return reply(&room, Err(format!("Machine {machine} not found"))).await;
+    };
+
+    let result = match command.as_str() {
+        "!status" => match &target {
+            Target::Direct { connection, .. } => match direct_quick_status(connection).await {
+                Ok(status) => {
+                    let remaining =
+                        if matches!(&status.runprogress, PossibleRunProgress::Running(_)) {
+                            connection.get_run_remaining_time().await.ok().flatten()
+                        } else {
+                            None
+                        };
+                    let (plain, html) = quick_status_bodies(&status, remaining);
+                    send_matrix_message_with_plain(&room, &plain, &html, false).await?;
+                    return Ok(());
+                }
+                Err(error) => Err(format!("error getting status: {error}")),
+            },
+            Target::Server(server) => server_status_text(server)
+                .await
+                .map_err(|error| format!("error getting status: {error}")),
+        },
+        "!command" => {
+            let text = parts.collect::<Vec<&str>>().join(" ");
+            match qslib::parser::Command::parse(&mut text.as_bytes()) {
+                Ok(parsed) => raw_command(&target, parsed, &text).await,
+                Err(error) => Err(format!("Error parsing command: {error}")),
+            }
+        }
+        "!close" => close_drawer(&target).await,
+        "!open" => open_drawer(&target).await,
+        "!abort" => run_action(&target, machine, RunAction::Abort).await,
+        "!stop" => run_action(&target, machine, RunAction::Stop).await,
+        "!power" => {
+            let action = parts.next().map(str::to_ascii_lowercase);
+            power(&target, machine, action.as_deref(), settings.allow_control).await
+        }
+        "!protocol" => match protocol(&target).await {
+            Ok((plain, html)) => {
+                send_matrix_message_with_plain(&room, &plain, &html, false).await?;
+                return Ok(());
+            }
+            Err(error) => Err(format!("Error getting protocol: {error}")),
+        },
+        _ => unreachable!(),
+    };
+    if let Err(error) = &result {
+        error!("{command} {machine}: {error}");
+    }
+    reply(&room, result).await
 }
 
-async fn wait_for_confirmation(sas: SasVerification, emoji: [Emoji; 7]) {
+fn message_authorized(settings: &MatrixSettings, room: &str, sender: &str) -> bool {
+    settings.rooms.iter().any(|allowed| allowed == room)
+        && (settings.allowed_users.is_empty()
+            || settings
+                .allowed_users
+                .iter()
+                .any(|allowed| allowed == sender))
+}
+
+async fn wait_for_confirmation(sas: SasVerification, emoji: [Emoji; 7]) -> Result<(), MatrixError> {
     println!("\nDo the emojis match: \n{}", format_emojis(emoji));
     print!("Confirm with `yes` or cancel with `no`: ");
-    std::io::stdout()
-        .flush()
-        .expect("We should be able to flush stdout");
+    std::io::stdout().flush()?;
 
     let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
-        .expect("error: unable to read user input");
+    std::io::stdin().read_line(&mut input)?;
 
     match input.trim().to_lowercase().as_ref() {
-        "yes" | "true" | "ok" => sas.confirm().await.unwrap(),
-        _ => sas.cancel().await.unwrap(),
+        "yes" | "true" | "ok" => sas.confirm().await?,
+        _ => sas.cancel().await?,
     }
+    Ok(())
 }
 
-async fn print_devices(user_id: &UserId, client: &Client) {
+async fn print_devices(user_id: &UserId, client: &Client) -> Result<(), MatrixError> {
     println!("Devices of user {user_id}");
 
-    for device in client
-        .encryption()
-        .get_user_devices(user_id)
-        .await
-        .unwrap()
-        .devices()
-    {
-        if device.device_id()
-            == client
-                .device_id()
-                .expect("We should be logged in now and know our device id")
-        {
+    let devices = client.encryption().get_user_devices(user_id).await?;
+    let Some(current_device_id) = client.device_id() else {
+        warn!("Cannot list verification devices before the Matrix device ID is available");
+        return Ok(());
+    };
+    for device in devices.devices() {
+        if device.device_id() == current_device_id {
             continue;
         }
 
@@ -741,16 +613,19 @@ async fn print_devices(user_id: &UserId, client: &Client) {
             if device.is_verified() { "✅" } else { "❌" }
         );
     }
+    Ok(())
 }
 
-async fn sas_verification_handler(client: Client, sas: SasVerification) {
+async fn sas_verification_handler(client: Client, sas: SasVerification) -> Result<(), MatrixError> {
     println!(
         "Starting verification with {} {}",
-        &sas.other_device().user_id(),
-        &sas.other_device().device_id()
+        sas.other_device().user_id(),
+        sas.other_device().device_id()
     );
-    print_devices(sas.other_device().user_id(), &client).await;
-    sas.accept().await.unwrap();
+    if let Err(error) = print_devices(sas.other_device().user_id(), &client).await {
+        warn!("Cannot list devices before SAS verification: {error}");
+    }
+    sas.accept().await?;
 
     let mut stream = sas.changes();
 
@@ -760,12 +635,17 @@ async fn sas_verification_handler(client: Client, sas: SasVerification) {
                 emojis,
                 decimals: _,
             } => {
-                tokio::spawn(wait_for_confirmation(
-                    sas.clone(),
-                    emojis
-                        .expect("We only support verifications using emojis")
-                        .emojis,
-                ));
+                let Some(emojis) = emojis else {
+                    warn!("Cancelling SAS verification without emoji support");
+                    sas.cancel().await?;
+                    break;
+                };
+                let sas = sas.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = wait_for_confirmation(sas, emojis.emojis).await {
+                        error!("SAS confirmation failed: {error}");
+                    }
+                });
             }
             SasState::Done { .. } => {
                 let device = sas.other_device();
@@ -777,7 +657,9 @@ async fn sas_verification_handler(client: Client, sas: SasVerification) {
                     device.local_trust_state()
                 );
 
-                print_devices(sas.other_device().user_id(), &client).await;
+                if let Err(error) = print_devices(sas.other_device().user_id(), &client).await {
+                    warn!("Cannot list devices after SAS verification: {error}");
+                }
 
                 break;
             }
@@ -795,17 +677,18 @@ async fn sas_verification_handler(client: Client, sas: SasVerification) {
             | SasState::Confirmed => (),
         }
     }
+    Ok(())
 }
 
-async fn request_verification_handler(client: Client, request: VerificationRequest) {
+async fn request_verification_handler(
+    client: Client,
+    request: VerificationRequest,
+) -> Result<(), MatrixError> {
     println!(
         "Accepting verification request from {}",
         request.other_user_id(),
     );
-    request
-        .accept()
-        .await
-        .expect("Can't accept verification request");
+    request.accept().await?;
 
     let mut stream = request.changes();
 
@@ -815,15 +698,19 @@ async fn request_verification_handler(client: Client, request: VerificationReque
             | VerificationRequestState::Requested { .. }
             | VerificationRequestState::Ready { .. } => (),
             VerificationRequestState::Transitioned { verification } => {
-                // We only support SAS verification.
                 if let Verification::SasV1(s) = verification {
-                    tokio::spawn(sas_verification_handler(client, s));
+                    tokio::spawn(async move {
+                        if let Err(error) = sas_verification_handler(client, s).await {
+                            error!("SAS verification failed: {error}");
+                        }
+                    });
                     break;
                 }
             }
             VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => break,
         }
     }
+    Ok(())
 }
 
 async fn send_matrix_message(
@@ -831,7 +718,41 @@ async fn send_matrix_message(
     message: &str,
     important: bool,
 ) -> Result<(), matrix_sdk::Error> {
-    let mut content = RoomMessageEventContent::text_html(message, message);
+    let (plain, html) = text_message_bodies(message);
+    let mut content = RoomMessageEventContent::text_html(plain, html);
+    if important {
+        content.mentions = Some(Mentions::with_room_mention());
+    }
+    room.send(content).await?;
+    Ok(())
+}
+
+// Query failures render the protocol without a current-position marker.
+async fn current_run_position(conn: &Arc<QSConnection>) -> (Option<i64>, Option<i64>, Option<i64>) {
+    let mut query = match QuickStatusQuery.send(conn).await {
+        Ok(q) => q,
+        Err(_) => return (None, None, None),
+    };
+    match query.receive_response().await {
+        Ok(Ok(status)) => match status.runprogress {
+            PossibleRunProgress::Running(rp) => (
+                rp.stage.parse().ok(),
+                rp.step.parse().ok(),
+                rp.cycle.parse().ok(),
+            ),
+            PossibleRunProgress::NotRunning(_) => (None, None, None),
+        },
+        _ => (None, None, None),
+    }
+}
+
+async fn send_matrix_message_with_plain(
+    room: &Room,
+    plain: &str,
+    html: &str,
+    important: bool,
+) -> Result<(), matrix_sdk::Error> {
+    let mut content = RoomMessageEventContent::text_html(plain, html);
     if important {
         content.mentions = Some(Mentions::with_room_mention());
     }
@@ -844,17 +765,31 @@ pub enum MatrixError {
     #[error("Matrix error: {0}")]
     MatrixErr(#[from] matrix_sdk::Error),
     #[error("Matrix error: {0}")]
-    EchoErr(#[from] CommandError<ErrorResponse>),
+    EchoErr(#[source] Box<CommandError<ErrorResponse>>),
     #[error("Sending error: {0}")]
     SendErr(#[from] SendCommandError),
     #[error("Receiving error: {0}")]
     ReceiveErr(#[from] ReceiveOkResponseError),
+    #[error("Instrument connection error: {0}")]
+    ConnectionErr(#[from] ConnectionError),
     #[error("Client build error: {0}")]
-    ClientBuildError(#[from] matrix_sdk::ClientBuildError),
+    ClientBuildError(#[source] Box<matrix_sdk::ClientBuildError>),
     #[error("Room ID parse error: {0}")]
     RoomIdParseError(#[from] matrix_sdk::IdParseError),
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
+}
+
+impl From<CommandError<ErrorResponse>> for MatrixError {
+    fn from(error: CommandError<ErrorResponse>) -> Self {
+        Self::EchoErr(Box::new(error))
+    }
+}
+
+impl From<matrix_sdk::ClientBuildError> for MatrixError {
+    fn from(error: matrix_sdk::ClientBuildError) -> Self {
+        Self::ClientBuildError(Box::new(error))
+    }
 }
 
 async fn persist_sync_token(
@@ -873,8 +808,10 @@ async fn persist_sync_token(
 
 pub async fn setup_matrix(
     settings: &MatrixSettings,
-    qs_connections: Arc<DashMap<String, (Arc<QSConnection>, MachineConfig)>>,
+    qs_connections: Connections,
     all_machines: Vec<MachineConfig>,
+    outbox: Arc<Outbox<MatrixOutput>>,
+    cancellation: CancellationToken,
 ) -> Result<(), MatrixError> {
     debug!(
         "Setting up Matrix client with homeserver: {}",
@@ -969,8 +906,6 @@ pub async fn setup_matrix(
 
     debug!("Performing initial sync");
     let response = client.sync_once(sync_settings.clone()).await?;
-    // sync_settings = sync_settings.token(response.next_batch.clone());
-
     debug!("Persisting sync token");
     persist_sync_token(&settings.session_file, response.next_batch.clone()).await?;
 
@@ -980,7 +915,7 @@ pub async fn setup_matrix(
         client.join_room_by_id(&room_id).await?;
     }
 
-    let log_room = client
+    client
         .get_room(&matrix_sdk::ruma::RoomId::parse(&settings.rooms[0])?)
         .ok_or_else(|| {
             MatrixError::IoError(std::io::Error::new(
@@ -1016,21 +951,37 @@ pub async fn setup_matrix(
     }
 
     if settings.allow_verification {
+        let allowed_users = settings.allowed_users.clone();
         client.add_event_handler(
-            |ev: ToDeviceKeyVerificationRequestEvent, client: Client| async move {
-                let request = match client
-                    .encryption()
-                    .get_verification_request(&ev.sender, &ev.content.transaction_id)
-                    .await
-                {
-                    Some(req) => req,
-                    None => {
-                        error!("Verification request object wasn't created");
+            move |ev: ToDeviceKeyVerificationRequestEvent, client: Client| {
+                let allowed_users = allowed_users.clone();
+                async move {
+                    if !allowed_users.is_empty()
+                        && !allowed_users
+                            .iter()
+                            .any(|allowed| allowed == ev.sender.as_str())
+                    {
+                        warn!("Ignoring verification request from {}", ev.sender);
                         return;
                     }
-                };
+                    let request = match client
+                        .encryption()
+                        .get_verification_request(&ev.sender, &ev.content.transaction_id)
+                        .await
+                    {
+                        Some(req) => req,
+                        None => {
+                            error!("Verification request object wasn't created");
+                            return;
+                        }
+                    };
 
-                tokio::spawn(request_verification_handler(client, request));
+                    tokio::spawn(async move {
+                        if let Err(error) = request_verification_handler(client, request).await {
+                            error!("Matrix verification request failed: {error}");
+                        }
+                    });
+                }
             },
         );
     }
@@ -1039,7 +990,7 @@ pub async fn setup_matrix(
     let matrix_client = client.clone();
     let (sync_error_tx, mut sync_error_rx) = tokio::sync::mpsc::unbounded_channel::<MatrixError>();
 
-    tokio::spawn(async move {
+    let _sync_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         if let Err(e) = matrix_client
             .sync(SyncSettings::default().token(response.next_batch))
             .await
@@ -1047,94 +998,12 @@ pub async fn setup_matrix(
             error!("Matrix sync loop error: {}", e);
             let _ = sync_error_tx.send(MatrixError::MatrixErr(e));
         }
-    });
+    }));
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, LogMessage)>();
-
-    let qs_connections_for_tasks = qs_connections.clone();
-
-    for x in qs_connections.iter() {
-        let name = x.value().1.name.clone();
-        let tx = tx.clone();
-        let qs_connections_clone = qs_connections_for_tasks.clone();
-        let task_name = name.clone();
-        tokio::spawn(async move {
-            let mut backoff_secs = 1u64;
-            const MAX_BACKOFF_SECS: u64 = 60;
-            let mut last_conn_id = None::<usize>;
-            loop {
-                let current_conn = qs_connections_clone.get(&task_name);
-                let (conn, conn_id) = match current_conn {
-                    Some(entry) => {
-                        let conn = entry.value().0.clone();
-                        let conn_id = Arc::as_ptr(&conn) as usize;
-                        (conn, conn_id)
-                    }
-                    None => {
-                        debug!("Machine {} not in connections map, waiting", task_name);
-                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                        backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
-                        last_conn_id = None;
-                        continue;
-                    }
-                };
-
-                if Some(conn_id) == last_conn_id {
-                    debug!(
-                        "Machine {} connection unchanged, waiting for new connection",
-                        task_name
-                    );
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-
-                last_conn_id = Some(conn_id);
-                backoff_secs = 1;
-                let mut inner_sm = conn.subscribe_log(&["Run", "Error"]).await;
-                debug!("Subscribed to log stream for machine {}", task_name);
-
-                loop {
-                    match inner_sm.next().await {
-                        Some((topic, Ok(msg))) => {
-                            if (topic == "Run" || topic == "Error")
-                                && let Err(e) = tx.send((task_name.clone(), msg))
-                            {
-                                error!("Failed to send message for {}: {}", task_name, e);
-                                break;
-                            }
-                        }
-                        Some((topic, Err(BroadcastStreamRecvError::Lagged(n)))) => {
-                            warn!(
-                                "Machine {} topic {} lagged by {} messages",
-                                task_name, topic, n
-                            );
-                        }
-                        None => {
-                            warn!("Stream ended for machine {}, will reconnect", task_name);
-                            last_conn_id = None;
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    info!("Matrix connected");
-
+    info!("Matrix connected; delivery worker started");
     loop {
         tokio::select! {
-            msg_result = rx.recv() => {
-                match msg_result {
-                    Some((name, msg)) => {
-                        handle_run_message(name, msg, &log_room).await;
-                    }
-                    None => {
-                        warn!("Message channel closed, reconnecting");
-                        break;
-                    }
-                }
-            }
+            _ = cancellation.cancelled() => return Ok(()),
             sync_error = sync_error_rx.recv() => {
                 if let Some(e) = sync_error {
                     error!("Matrix sync error received, reconnecting: {}", e);
@@ -1144,24 +1013,193 @@ pub async fn setup_matrix(
                     break;
                 }
             }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                deliver_next(&client, &outbox).await?;
+            }
         }
     }
 
     Ok(())
 }
 
-async fn handle_run_message(name: String, msg: LogMessage, room: &Room) {
-    // We only want to notify if the message contains: "Error", "Ended", "Aborted", "Stopped", "Starting"
-    if msg.message.contains("Error")
-        || msg.message.contains("Ended")
-        || msg.message.contains("Aborted")
-        || msg.message.contains("Stopped")
-        || msg.message.contains("Starting")
-    {
-        let mm = format!("{}: {}", name, msg.message);
-        match send_matrix_message(room, &mm, true).await {
-            Ok(_) => (),
-            Err(e) => error!("Error sending message: {}", e),
+/// Sends the first queued message, if any. A message for a room that is not
+/// joined can never be sent, so it is dropped rather than left to hold up the
+/// queue; an error from sending it is returned and the message is kept.
+async fn deliver_next(client: &Client, outbox: &Outbox<MatrixOutput>) -> Result<(), MatrixError> {
+    let Some((through, mut deliveries)) = outbox.peek(1) else {
+        return Ok(());
+    };
+    let delivery = deliveries.remove(0);
+    let Ok(room_id) = matrix_sdk::ruma::RoomId::parse(&delivery.room) else {
+        error!(
+            "Dropping Matrix message for invalid room id {}: {}",
+            delivery.room, delivery.body
+        );
+        outbox.remove_through(through);
+        return Ok(());
+    };
+    // The client also knows rooms it has left or been removed from.
+    let room = client
+        .get_room(&room_id)
+        .filter(|room| room.state() == matrix_sdk::RoomState::Joined);
+    let Some(room) = room else {
+        error!(
+            "Dropping Matrix message for room {}, which is not joined: {}",
+            delivery.room, delivery.body
+        );
+        outbox.remove_through(through);
+        return Ok(());
+    };
+    let (plain, html) = text_message_bodies(&delivery.body);
+    let mut content = RoomMessageEventContent::text_html(plain, html);
+    content.mentions = Some(Mentions::with_room_mention());
+    room.send(content)
+        .with_transaction_id(delivery.transaction_id.into())
+        .await?;
+    outbox.remove_through(through);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A homeserver whose sync reports that the bot has left `!left:example.org`.
+    /// Any other request gets an empty object.
+    async fn fake_homeserver() -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    loop {
+                        let mut request = String::new();
+                        if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            stream.read_line(&mut line).await.unwrap();
+                            let line = line.trim_end().to_ascii_lowercase();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(value) = line.strip_prefix("content-length:") {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        stream.read_exact(&mut body).await.unwrap();
+                        let path = request.split_whitespace().nth(1).unwrap_or("");
+                        let reply = if path.starts_with("/_matrix/client/versions") {
+                            r#"{"versions":["v1.11"]}"#
+                        } else if path.contains("/sync") {
+                            r#"{"next_batch":"s1","rooms":{"leave":{"!left:example.org":{}}}}"#
+                        } else if path.contains("/keys/upload") {
+                            r#"{"one_time_key_counts":{}}"#
+                        } else {
+                            "{}"
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        if stream.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_message_for_a_room_that_is_not_joined_is_dropped() {
+        let client = Client::builder()
+            .homeserver_url(fake_homeserver().await)
+            .build()
+            .await
+            .unwrap();
+        let session: MatrixSession = serde_json::from_str(
+            r#"{"user_id":"@bot:example.org","device_id":"DEVICE","access_token":"token"}"#,
+        )
+        .unwrap();
+        client.restore_session(session).await.unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let left = matrix_sdk::ruma::RoomId::parse("!left:example.org").unwrap();
+        assert_eq!(
+            client.get_room(&left).unwrap().state(),
+            matrix_sdk::RoomState::Left
+        );
+
+        let outbox = Outbox::new(10);
+        let message = |room: &str| MatrixOutput {
+            room: room.into(),
+            body: "qpcr1: Ended run".into(),
+            transaction_id: "qs-monitor-test".into(),
+        };
+        outbox.extend([
+            message("!left:example.org"),
+            message("!absent:example.org"),
+            message("not a room id"),
+        ]);
+        for pending in [2, 1, 0] {
+            deliver_next(&client, &outbox).await.unwrap();
+            assert_eq!(outbox.stats().pending, pending);
         }
+    }
+
+    #[test]
+    fn matrix_commands_honor_room_and_optional_sender_allowlist() {
+        let settings = MatrixSettings {
+            password: String::new(),
+            user: String::new(),
+            rooms: vec!["!operators:example.org".into()],
+            allowed_users: vec!["@alice:example.org".into()],
+            host: String::new(),
+            session_file: PathBuf::new(),
+            allow_verification: false,
+            allow_commands: true,
+            allow_control: false,
+            allow_raw_commands: false,
+        };
+
+        assert!(message_authorized(
+            &settings,
+            "!operators:example.org",
+            "@alice:example.org"
+        ));
+        assert!(!message_authorized(
+            &settings,
+            "!other:example.org",
+            "@alice:example.org"
+        ));
+        assert!(!message_authorized(
+            &settings,
+            "!operators:example.org",
+            "@mallory:example.org"
+        ));
+
+        let room_only_settings = MatrixSettings {
+            allowed_users: Vec::new(),
+            ..settings
+        };
+        assert!(message_authorized(
+            &room_only_settings,
+            "!operators:example.org",
+            "@mallory:example.org"
+        ));
+        assert!(!message_authorized(
+            &room_only_settings,
+            "!other:example.org",
+            "@mallory:example.org"
+        ));
     }
 }

@@ -1,0 +1,14 @@
+name: Simulator
+description: >-
+  Start the instrument simulator from the .simulator checkout on the job
+  container's network, as host `instrument`, and remove it when the job ends.
+inputs:
+  args:
+    description: Arguments for `simctl up`, such as the version and model
+    required: true
+runs:
+  using: sh
+  # Steps with `if: always()` do not run when a job is cancelled, but post
+  # steps of actions do, so the simulator is removed here.
+  main: sh "$GITHUB_ACTION_PATH/start.sh"
+  post: sh "$GITHUB_ACTION_PATH/stop.sh"

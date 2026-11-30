@@ -153,10 +153,7 @@ def test_plot_temperatures_altair_with_options(exp: Experiment) -> None:
 
 def test_altair_error_handling(exp: Experiment) -> None:
     """Test error handling in Altair plotting methods."""
-    try:
-        import altair as alt
-    except ImportError:
-        pytest.skip("Altair not available")
+    pytest.importorskip("altair")
 
     # Test invalid duration units
     with pytest.raises(ValueError, match="Invalid duration_units"):
@@ -169,11 +166,8 @@ def test_altair_error_handling(exp: Experiment) -> None:
 
 def test_altair_chart_data_structure(exp: Experiment) -> None:
     """Test that Altair charts contain expected data structure."""
-    try:
-        import altair as alt
-        import polars as pl
-    except ImportError:
-        pytest.skip("Altair or Polars not available")
+    pytest.importorskip("altair")
+    pl = pytest.importorskip("polars")
 
     chart = exp.plot_over_time_altair()
 

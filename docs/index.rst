@@ -11,39 +11,36 @@ qslib |version|
 Introduction
 ------------
 
-QSLib is a package for interacting with Applied Biosystems' QuantStudio
-qPCR machines, intended for non-qPCR uses, such as DNA computing and
-molecular programming systems.
+*LLM-written*
 
-There are a few different ways to use QSLib:
+QSLib creates, runs, and processes experiments on Applied Biosystems
+QuantStudio qPCR machines. It is primarily intended for non-qPCR uses such as
+DNA computing and molecular programming.
 
-- Through its command-line script, `qslib`, which has a number of subcommands allowing basic machine control, experiment
-  file information, and data export.
+The project provides:
 
-- As a library in Python, often either in the REPL, or via a notebook system like Jupyter.  QSLib uses nest-asyncio to
-  allow it to operate seamlessly within Jupyter notebooks.  This allows experiment creation, modification, and processing,
-  data plotting, machine control, and all other features.  Machine communication, however, does require some setup.
-
-- As a monitoring system integrated with Matrix and InfluxDB.  This allows real-time storage of machine and run state
-  and fluorescence data, and almost-live synchronization of in-progress and finished experiment files (in-progress
-  files may not be usable by AB's software).
+- the ``qslib`` command for machine control, file inspection, and export;
+- a Python API for experiments, protocols, plotting, and machine control; and
+- ``qs-monitor`` for durable InfluxDB collection and Matrix notifications.
 
 Basic use within Python
 -----------------------
 
-Basic of QSLib is mostly built around the :class:`Experiment` and :class:`Machine` classes, along with several classes for
-defining a :class:`PlateSetup` and temperature :class:`Protocol`.
+*LLM-written*
 
-By default (as of v0.5.0), most methods communicating with a machine are "automatic": they handle connection
-and disconnection, and access levels, automatically.  They are also written so that, if there is no passsword
-required, the machine's hostname as a string can be used as a reference to the machine.  So, for example, if you
-want to run an experiment :code:`experiment` on machine `example-qs5`, you could use: :code:`experiment.run("example-qs5")`, or,
-to load an experiment named `my-experiment` from a machine, you could use
-:code:`experiment = Experiment.from_machine("example-qs5", "my-experiment")`.  Similarly, to open the machine's drawer,
-you could use :code:`Machine("example-qs5").drawer_open()`.
+The main types are :class:`Experiment`, :class:`Machine`,
+:class:`PlateSetup`, and :class:`Protocol`. Automatic calls open a connection,
+select the required access level, and disconnect afterward. A host name can be
+used directly when no password or extra connection settings are needed:
 
-Documention contents
---------------------
+.. code-block:: python
+
+   experiment.run("example-qs5")
+   loaded = Experiment.from_machine("example-qs5", "my-experiment")
+   Machine("example-qs5").drawer_open()
+
+Documentation contents
+----------------------
 
 .. toctree::
     tutorial
@@ -51,18 +48,19 @@ Documention contents
     machines
     commandline
     monitor
+    server
     setup
 
 .. toctree::
    :maxdepth: 3
 
-   API Reference <api/modules>
+   API Reference <api>
 
 .. toctree::
    :maxdepth: 2
 
    changelog
-   License <LICENSE.txt>
+   License <license>
    authors
 
 

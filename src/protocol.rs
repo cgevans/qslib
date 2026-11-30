@@ -1,4 +1,6 @@
-use crate::parser::{ArgMap, Command, ParseError, Value};
+use crate::parser::{
+    quote_string_as_string, quote_string_if_needed, ArgMap, Command, ParseError, Value,
+};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::Writer;
 use std::any::Any;
@@ -243,6 +245,17 @@ fn extract_string(value: &Value, cmd: &Command) -> Result<String, ProtocolParseE
             value_type: "string".to_string(),
             protocol_string: command_to_string(cmd),
         })
+}
+
+/// Extract a name or label that may have been written unquoted, and so parsed as a
+/// number or a boolean rather than a string.
+fn extract_name(value: &Value, cmd: &Command) -> Result<String, ProtocolParseError> {
+    match value {
+        Value::Int(i) => Ok(i.to_string()),
+        Value::Float(f) => Ok(format_scpi_number(*f)),
+        Value::Bool(b) => Ok(b.to_string()),
+        _ => extract_string(value, cmd),
+    }
 }
 
 fn get_option_i64(
@@ -637,7 +650,9 @@ fn extract_commands_from_value(
 
             // Strip inline comments from the string
             // Comments start with # and continue to end of line, but not if inside quotes or XML tags
-            let mut result = String::with_capacity(s.len());
+            // Work on bytes, and rebuild the string at the end: pushing bytes as chars
+            // would reinterpret each byte of a multi-byte UTF-8 character separately.
+            let mut result: Vec<u8> = Vec::with_capacity(s.len());
             let bytes = s.as_bytes();
             let mut i = 0;
             let mut in_quotes = false;
@@ -647,27 +662,27 @@ fn extract_commands_from_value(
                 let b = bytes[i];
                 if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
                     in_quotes = !in_quotes;
-                    result.push(b as char);
+                    result.push(b);
                 } else if b == b'<' && !in_quotes {
                     in_xml_tag = true;
-                    result.push(b as char);
+                    result.push(b);
                 } else if b == b'>' && !in_quotes {
                     in_xml_tag = false;
-                    result.push(b as char);
+                    result.push(b);
                 } else if b == b'#' && !in_quotes && !in_xml_tag {
                     // Found inline comment, skip to end of line
                     while i < bytes.len() && bytes[i] != b'\n' {
                         i += 1;
                     }
                     if i < bytes.len() {
-                        result.push('\n');
+                        result.push(b'\n');
                     }
                 } else {
-                    result.push(b as char);
+                    result.push(b);
                 }
                 i += 1;
             }
-            s = result;
+            s = String::from_utf8_lossy(&result).into_owned();
 
             // Parse commands from the XML content
             // Commands are separated by newlines, but XML values can span multiple lines
@@ -801,6 +816,8 @@ impl ProtoCommand for CustomStep {
 pub struct Step {
     pub time: i64,
     pub temperature: Vec<f64>,
+    /// Percentage of the configured run-mode ramp rate.
+    pub ramp_rate: f64,
     pub collect: Option<bool>,
     pub temp_increment: f64,
     pub temp_incrementcycle: i64,
@@ -872,6 +889,10 @@ impl Step {
             }
         }
 
+        if self.ramp_rate != 100.0 {
+            elems.push(format!("{}% ramp rate", self.ramp_rate));
+        }
+
         let mut result = if let Some(idx) = index {
             format!("{}. {}", idx, elems.join(", "))
         } else {
@@ -901,6 +922,74 @@ impl Step {
 
         result
     }
+}
+
+/// Read the body of the STEP command `cmd` as a standard step: RAMP and HOLD, or RAMP,
+/// HACFILT (or HOLDANDCOLLECTFILTER) and HOLDANDCOLLECT.  Returns None for any other
+/// body, including a HOLD without a time, so that it can be kept as a custom step.
+fn standard_step(cmd: &Command, body: &[Command]) -> Result<Option<Step>, ProtocolParseError> {
+    let names: Vec<String> = body.iter().map(get_command_name).collect();
+    let (ramp, filter_cmd, hold) = match names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["RAMP", "HOLD"] => (&body[0], None, &body[1]),
+        ["RAMP", "HACFILT" | "HOLDANDCOLLECTFILTER", "HOLDANDCOLLECT"] => {
+            (&body[0], Some(&body[1]), &body[2])
+        }
+        _ => return Ok(None),
+    };
+    let time = match hold.args.first() {
+        Some(value) => extract_i64_option(value, cmd)?,
+        None => None,
+    };
+    let Some(time) = time else {
+        return Ok(None);
+    };
+
+    let repeat = get_option_i64(&cmd.options, "repeat", 1, cmd)?;
+    let temp_incrementstep = get_option_i64(&ramp.options, "incrementstep", 2, cmd)?;
+    let time_incrementstep = get_option_i64(&hold.options, "incrementstep", 2, cmd)?;
+
+    let mut step = Step {
+        time,
+        temperature: extract_temperature_list_from_args(&ramp.args, cmd, DEFAULT_NUM_ZONES)?,
+        ramp_rate: get_option_f64(&ramp.options, "rate", 100.0, cmd)?,
+        collect: Some(false),
+        temp_increment: get_option_f64(&ramp.options, "increment", 0.0, cmd)?,
+        temp_incrementcycle: get_option_i64(&ramp.options, "incrementcycle", 2, cmd)?,
+        temp_incrementpoint: (temp_incrementstep <= repeat).then_some(temp_incrementstep),
+        time_increment: get_option_i64(&hold.options, "increment", 0, cmd)?,
+        time_incrementcycle: get_option_i64(&hold.options, "incrementcycle", 2, cmd)?,
+        time_incrementpoint: (time_incrementstep <= repeat).then_some(time_incrementstep),
+        filters: Vec::new(),
+        pcr: false,
+        quant: true,
+        tiff: false,
+        repeat,
+        default_filters: Vec::new(),
+    };
+
+    if let Some(filter_cmd) = filter_cmd {
+        let filters = filter_cmd
+            .args
+            .iter()
+            .map(|value| extract_string(value, cmd))
+            .collect::<Result<Vec<_>, _>>()?;
+        step.collect = Some(!filters.is_empty());
+        if filter_cmd.options.get("qslibdf").is_some() && !filters.is_empty() {
+            step.default_filters = filters;
+        } else {
+            step.filters = filters;
+        }
+        step.tiff = get_option_bool(&hold.options, "tiff", false, cmd)?;
+        step.quant = get_option_bool(&hold.options, "quant", true, cmd)?;
+        step.pcr = get_option_bool(&hold.options, "pcr", false, cmd)?;
+    }
+
+    Ok(Some(step))
 }
 
 impl ProtoCommand for Step {
@@ -935,145 +1024,8 @@ impl ProtoCommand for Step {
             });
         }
 
-        let repeat = get_option_i64(&cmd.options, "repeat", 1, cmd)?;
-
-        if nested_commands.len() == 3 {
-            let cmd1_name = get_command_name(&nested_commands[0]);
-            let cmd2_name = get_command_name(&nested_commands[1]);
-            let cmd3_name = get_command_name(&nested_commands[2]);
-
-            if cmd1_name == "RAMP"
-                && (cmd2_name == "HACFILT" || cmd2_name == "HOLDANDCOLLECTFILTER")
-                && cmd3_name == "HOLDANDCOLLECT"
-            {
-                let r_temp = extract_temperature_list_from_args(
-                    &nested_commands[0].args,
-                    cmd,
-                    DEFAULT_NUM_ZONES,
-                )?;
-                let r_increment =
-                    get_option_f64(&nested_commands[0].options, "increment", 0.0, cmd)?;
-                let r_incrementcycle =
-                    get_option_i64(&nested_commands[0].options, "incrementcycle", 2, cmd)?;
-                let r_incrementstep =
-                    get_option_i64(&nested_commands[0].options, "incrementstep", 2, cmd)?;
-
-                let hf_filters: Result<Vec<String>, ParseError> = nested_commands[1]
-                    .args
-                    .iter()
-                    .map(|v| v.try_into())
-                    .collect();
-                let mut filters = hf_filters.map_err(|e| parse_error_to_protocol_error(e, cmd))?;
-                let mut default_filters = Vec::new();
-                let has_default_marker = nested_commands[1].options.get("qslibdf").is_some();
-
-                let h_time = extract_i64(&nested_commands[2].args[0], cmd)?;
-                let h_increment = get_option_i64(&nested_commands[2].options, "increment", 0, cmd)?;
-                let h_incrementcycle =
-                    get_option_i64(&nested_commands[2].options, "incrementcycle", 2, cmd)?;
-                let h_incrementstep =
-                    get_option_i64(&nested_commands[2].options, "incrementstep", 2, cmd)?;
-                let h_tiff = get_option_bool(&nested_commands[2].options, "tiff", false, cmd)?;
-                let h_quant = get_option_bool(&nested_commands[2].options, "quant", true, cmd)?;
-                let h_pcr = get_option_bool(&nested_commands[2].options, "pcr", false, cmd)?;
-
-                let mut collect = !filters.is_empty();
-                if has_default_marker && !filters.is_empty() {
-                    default_filters = filters.clone();
-                    filters = Vec::new();
-                    collect = true;
-                }
-
-                let time_incrementpoint = if h_incrementstep <= repeat {
-                    Some(h_incrementstep)
-                } else {
-                    None
-                };
-
-                let temp_incrementpoint = if r_incrementstep <= repeat {
-                    Some(r_incrementstep)
-                } else {
-                    None
-                };
-
-                return Ok(Box::new(Step {
-                    time: h_time,
-                    temperature: r_temp,
-                    collect: Some(collect),
-                    temp_increment: r_increment,
-                    temp_incrementcycle: r_incrementcycle,
-                    temp_incrementpoint,
-                    time_increment: h_increment,
-                    time_incrementcycle: h_incrementcycle,
-                    time_incrementpoint,
-                    filters,
-                    pcr: h_pcr,
-                    quant: h_quant,
-                    tiff: h_tiff,
-                    repeat,
-                    default_filters,
-                }));
-            }
-        } else if nested_commands.len() == 2 {
-            let cmd1_name = get_command_name(&nested_commands[0]);
-            let cmd2_name = get_command_name(&nested_commands[1]);
-
-            if cmd1_name == "RAMP" && cmd2_name == "HOLD" {
-                let r_temp = extract_temperature_list_from_args(
-                    &nested_commands[0].args,
-                    cmd,
-                    DEFAULT_NUM_ZONES,
-                )?;
-                let r_increment =
-                    get_option_f64(&nested_commands[0].options, "increment", 0.0, cmd)?;
-                let r_incrementcycle =
-                    get_option_i64(&nested_commands[0].options, "incrementcycle", 2, cmd)?;
-                let r_incrementstep =
-                    get_option_i64(&nested_commands[0].options, "incrementstep", 2, cmd)?;
-
-                let h_time = extract_i64_option(&nested_commands[1].args[0], cmd)?;
-                if h_time.is_none() {
-                    return Err(ProtocolParseError::MissingField {
-                        field: "hold time".to_string(),
-                        protocol_string: protocol_string.clone(),
-                    });
-                }
-                let h_increment = get_option_i64(&nested_commands[1].options, "increment", 0, cmd)?;
-                let h_incrementcycle =
-                    get_option_i64(&nested_commands[1].options, "incrementcycle", 2, cmd)?;
-                let h_incrementstep =
-                    get_option_i64(&nested_commands[1].options, "incrementstep", 2, cmd)?;
-
-                let time_incrementpoint = if h_incrementstep <= repeat {
-                    Some(h_incrementstep)
-                } else {
-                    None
-                };
-
-                let temp_incrementpoint = if r_incrementstep <= repeat {
-                    Some(r_incrementstep)
-                } else {
-                    None
-                };
-
-                return Ok(Box::new(Step {
-                    time: h_time.unwrap(),
-                    temperature: r_temp,
-                    collect: Some(false),
-                    temp_increment: r_increment,
-                    temp_incrementcycle: r_incrementcycle,
-                    temp_incrementpoint,
-                    time_increment: h_increment,
-                    time_incrementcycle: h_incrementcycle,
-                    time_incrementpoint,
-                    filters: Vec::new(),
-                    pcr: false,
-                    quant: true,
-                    tiff: false,
-                    repeat,
-                    default_filters: Vec::new(),
-                }));
-            }
+        if let Some(step) = standard_step(cmd, &nested_commands)? {
+            return Ok(Box::new(step));
         }
 
         Err(ProtocolParseError::UnexpectedStructure {
@@ -1107,6 +1059,8 @@ pub struct Stage {
     pub steps: Vec<StageStep>,
     pub repeat: i64,
     pub index: Option<i64>,
+    /// The stage's identifier in the instrument's protocol format, sent as the second
+    /// argument of the STAGE command.  Not a description: None gives `STAGE_<index>`.
     pub label: Option<String>,
     pub default_filters: Vec<String>,
 }
@@ -1131,7 +1085,7 @@ impl Stage {
         }
 
         let index = extract_i64(&cmd.args[0], cmd).ok();
-        let label = extract_string(&cmd.args[1], cmd).ok();
+        let label = extract_name(&cmd.args[1], cmd).ok();
         let steps_value = &cmd.args[2];
         let nested_commands = extract_commands_from_value(steps_value, Some(cmd))?;
 
@@ -1143,191 +1097,9 @@ impl Stage {
                 }
                 let commands_value = &step_cmd.args[1];
                 let nested_step_commands = extract_commands_from_value(commands_value, Some(cmd))?;
-                let repeat = get_option_i64(&step_cmd.options, "repeat", 1, cmd)?;
-
-                if nested_step_commands.len() == 3 {
-                    let cmd1_name = get_command_name(&nested_step_commands[0]);
-                    let cmd2_name = get_command_name(&nested_step_commands[1]);
-                    let cmd3_name = get_command_name(&nested_step_commands[2]);
-
-                    if cmd1_name == "RAMP"
-                        && (cmd2_name == "HACFILT" || cmd2_name == "HOLDANDCOLLECTFILTER")
-                        && cmd3_name == "HOLDANDCOLLECT"
-                    {
-                        let r_temp = extract_temperature_list_from_args(
-                            &nested_step_commands[0].args,
-                            cmd,
-                            DEFAULT_NUM_ZONES,
-                        )?;
-                        let r_increment = get_option_f64(
-                            &nested_step_commands[0].options,
-                            "increment",
-                            0.0,
-                            cmd,
-                        )?;
-                        let r_incrementcycle = get_option_i64(
-                            &nested_step_commands[0].options,
-                            "incrementcycle",
-                            2,
-                            cmd,
-                        )?;
-                        let r_incrementstep = get_option_i64(
-                            &nested_step_commands[0].options,
-                            "incrementstep",
-                            2,
-                            cmd,
-                        )?;
-
-                        let hf_filters: Result<Vec<String>, ProtocolParseError> =
-                            nested_step_commands[1]
-                                .args
-                                .iter()
-                                .map(|v| extract_string(v, cmd))
-                                .collect();
-                        let mut filters = hf_filters?;
-                        let mut default_filters = Vec::new();
-                        let has_default_marker =
-                            nested_step_commands[1].options.get("qslibdf").is_some();
-
-                        let h_time = extract_i64(&nested_step_commands[2].args[0], cmd)?;
-                        let h_increment =
-                            get_option_i64(&nested_step_commands[2].options, "increment", 0, cmd)?;
-                        let h_incrementcycle = get_option_i64(
-                            &nested_step_commands[2].options,
-                            "incrementcycle",
-                            2,
-                            cmd,
-                        )?;
-                        let h_incrementstep = get_option_i64(
-                            &nested_step_commands[2].options,
-                            "incrementstep",
-                            2,
-                            cmd,
-                        )?;
-                        let h_tiff =
-                            get_option_bool(&nested_step_commands[2].options, "tiff", false, cmd)?;
-                        let h_quant =
-                            get_option_bool(&nested_step_commands[2].options, "quant", true, cmd)?;
-                        let h_pcr =
-                            get_option_bool(&nested_step_commands[2].options, "pcr", false, cmd)?;
-
-                        let mut collect = !filters.is_empty();
-                        if has_default_marker && !filters.is_empty() {
-                            default_filters = filters.clone();
-                            filters = Vec::new();
-                            collect = true;
-                        }
-
-                        let time_incrementpoint = if h_incrementstep <= repeat {
-                            Some(h_incrementstep)
-                        } else {
-                            None
-                        };
-
-                        let temp_incrementpoint = if r_incrementstep <= repeat {
-                            Some(r_incrementstep)
-                        } else {
-                            None
-                        };
-
-                        steps.push(StageStep::Standard(Step {
-                            time: h_time,
-                            temperature: r_temp,
-                            collect: Some(collect),
-                            temp_increment: r_increment,
-                            temp_incrementcycle: r_incrementcycle,
-                            temp_incrementpoint,
-                            time_increment: h_increment,
-                            time_incrementcycle: h_incrementcycle,
-                            time_incrementpoint,
-                            filters,
-                            pcr: h_pcr,
-                            quant: h_quant,
-                            tiff: h_tiff,
-                            repeat,
-                            default_filters,
-                        }));
-                        continue;
-                    }
-                } else if nested_step_commands.len() == 2 {
-                    let cmd1_name = get_command_name(&nested_step_commands[0]);
-                    let cmd2_name = get_command_name(&nested_step_commands[1]);
-
-                    if cmd1_name == "RAMP" && cmd2_name == "HOLD" {
-                        let r_temp = extract_temperature_list_from_args(
-                            &nested_step_commands[0].args,
-                            cmd,
-                            DEFAULT_NUM_ZONES,
-                        )?;
-                        let r_increment = get_option_f64(
-                            &nested_step_commands[0].options,
-                            "increment",
-                            0.0,
-                            cmd,
-                        )?;
-                        let r_incrementcycle = get_option_i64(
-                            &nested_step_commands[0].options,
-                            "incrementcycle",
-                            2,
-                            cmd,
-                        )? as i64;
-                        let r_incrementstep = get_option_i64(
-                            &nested_step_commands[0].options,
-                            "incrementstep",
-                            2,
-                            cmd,
-                        )? as i64;
-
-                        let h_time = extract_i64_option(&nested_step_commands[1].args[0], cmd)?;
-                        if h_time.is_none() {
-                            continue;
-                        }
-                        let h_increment =
-                            get_option_i64(&nested_step_commands[1].options, "increment", 0, cmd)?;
-                        let h_incrementcycle = get_option_i64(
-                            &nested_step_commands[1].options,
-                            "incrementcycle",
-                            2,
-                            cmd,
-                        )? as i64;
-                        let h_incrementstep = get_option_i64(
-                            &nested_step_commands[1].options,
-                            "incrementstep",
-                            2,
-                            cmd,
-                        )? as i64;
-
-                        let time_incrementpoint = if h_incrementstep <= repeat {
-                            Some(h_incrementstep)
-                        } else {
-                            None
-                        };
-
-                        let temp_incrementpoint = if r_incrementstep <= repeat {
-                            Some(r_incrementstep)
-                        } else {
-                            None
-                        };
-
-                        steps.push(StageStep::Standard(Step {
-                            time: h_time.unwrap(),
-                            temperature: r_temp,
-                            collect: Some(false),
-                            temp_increment: r_increment,
-                            temp_incrementcycle: r_incrementcycle,
-                            temp_incrementpoint,
-                            time_increment: h_increment,
-                            time_incrementcycle: h_incrementcycle,
-                            time_incrementpoint,
-                            filters: Vec::new(),
-                            pcr: false,
-                            quant: true,
-                            tiff: false,
-                            repeat,
-                            default_filters: Vec::new(),
-                        }));
-                        continue;
-                    }
+                if let Some(step) = standard_step(step_cmd, &nested_step_commands)? {
+                    steps.push(StageStep::Standard(step));
+                    continue;
                 }
                 // Unrecognized step pattern — capture as Custom
                 steps.push(StageStep::Custom(nested_step_commands));
@@ -1342,7 +1114,7 @@ impl Stage {
             });
         }
 
-        let repeat = get_option_i64(&cmd.options, "repeat", 1, cmd)? as i64;
+        let repeat = get_option_i64(&cmd.options, "repeat", 1, cmd)?;
 
         let mut default_filters = Vec::new();
         for step in &steps {
@@ -1369,32 +1141,29 @@ impl Stage {
     }
 
     pub fn info_str(&self, index: Option<i64>) -> String {
-        let adds = if self.repeat > 1 { "s" } else { "" };
-        let mut stagestr = if let Some(idx) = index {
-            format!("{}. Stage with {} cycle{}", idx, self.repeat, adds)
-        } else {
-            format!("Stage with {} cycle{}", self.repeat, adds)
-        };
-
-        let stepstrs: Vec<String> = self
-            .steps
+        let lines = self
+            .view(index.unwrap_or(1), None, None, None)
+            .lines(index.is_some());
+        lines
             .iter()
-            .enumerate()
-            .map(|(i, step)| {
-                let step_info = match step {
-                    StageStep::Standard(s) => s.info_str(Some((i + 1) as i64), self.repeat),
-                    StageStep::Custom(cmds) => {
-                        format!("{}. Custom step of {} commands", i + 1, cmds.len())
-                    }
-                };
-                step_info
-                    .lines()
-                    .map(|line| format!("    {}", line))
-                    .collect::<Vec<String>>()
-                    .join("\n")
-            })
-            .collect();
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
+    /// Build the display view of this stage as stage `number`, marking a one-based
+    /// run position if this is the current stage.
+    fn view(
+        &self,
+        number: i64,
+        current_stage: Option<i64>,
+        current_step: Option<i64>,
+        current_cycle: Option<i64>,
+    ) -> StageView {
+        let stage_current = current_stage == Some(number);
+
+        let adds = if self.repeat > 1 { "s" } else { "" };
+        let mut summary = format!("Stage with {} cycle{}", self.repeat, adds);
         let total_duration: i64 = self
             .steps
             .iter()
@@ -1404,27 +1173,118 @@ impl Stage {
             })
             .sum();
         if total_duration > 0 {
-            stagestr.push_str(&format!(
+            summary.push_str(&format!(
                 " (total duration {})",
                 format_duration(total_duration)
             ));
         }
 
-        if stepstrs.len() > 1 {
-            stagestr.push_str(" of:\n");
-            stagestr.push_str(&stepstrs.join("\n"));
-        } else if !stepstrs.is_empty() {
-            stagestr.push_str(" of ");
-            let step_words: Vec<&str> = stepstrs[0].split_whitespace().collect();
-            if step_words.len() > 1 {
-                stagestr.push_str(&step_words[1..].join(" "));
-            } else {
-                stagestr.push_str(&stepstrs[0]);
-            }
-        }
+        let cycle = if stage_current && self.repeat > 1 {
+            current_cycle.map(|c| format!("cycle {}/{}", c, self.repeat))
+        } else {
+            None
+        };
 
-        stagestr
+        let steps = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(j, step)| {
+                let step_number = (j + 1) as i64;
+                let text = match step {
+                    StageStep::Standard(s) => s.info_str(None, self.repeat),
+                    StageStep::Custom(cmds) => {
+                        format!("Custom step of {} commands", cmds.len())
+                    }
+                };
+                StepView {
+                    number: step_number,
+                    text,
+                    current: stage_current && current_step == Some(step_number),
+                }
+            })
+            .collect();
+
+        StageView {
+            number,
+            summary,
+            current: stage_current,
+            cycle,
+            steps,
+        }
     }
+}
+
+impl StageView {
+    /// Render the stage as display lines, with step lines indented by four spaces.
+    fn lines(self, numbered: bool) -> Vec<ProtocolLine> {
+        let mut text = if numbered {
+            format!("{}. {}", self.number, self.summary)
+        } else {
+            self.summary
+        };
+        if let Some(cycle) = self.cycle {
+            text.push_str(&format!(", {cycle}"));
+        }
+        let mut out = Vec::new();
+        if self.steps.len() > 1 {
+            text.push_str(" of:");
+            out.push(ProtocolLine {
+                text,
+                current: self.current,
+            });
+            out.extend(self.steps.into_iter().map(|step| ProtocolLine {
+                text: format!("    {}. {}", step.number, step.text),
+                current: step.current,
+            }));
+        } else {
+            if let Some(step) = self.steps.into_iter().next() {
+                text.push_str(" of ");
+                text.push_str(&step.text);
+            }
+            out.push(ProtocolLine {
+                text,
+                current: self.current,
+            });
+        }
+        out
+    }
+}
+
+/// One display-compatible protocol line with optional position highlighting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtocolLine {
+    pub text: String,
+    pub current: bool,
+}
+
+/// Structured protocol data for custom rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtocolView {
+    pub name: String,
+    pub details: Vec<String>,
+    /// Display-formatted default filters.
+    pub default_filters: Option<String>,
+    pub stages: Vec<StageView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageView {
+    /// One-based instrument stage number.
+    pub number: i64,
+    pub summary: String,
+    pub current: bool,
+    /// Current cycle label for a repeating active stage.
+    pub cycle: Option<String>,
+    pub steps: Vec<StepView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepView {
+    /// One-based step number within the stage.
+    pub number: i64,
+    pub text: String,
+    pub current: bool,
 }
 
 fn oxford_list(items: &[String]) -> String {
@@ -1514,51 +1374,98 @@ pub struct Protocol {
 
 impl fmt::Display for Protocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Run Protocol {}", self.name)?;
-        let mut extras = Vec::new();
-        if self.volume != 0.0 {
-            extras.push(format!("sample volume {} µL", self.volume));
-        }
-        if !self.runmode.is_empty() {
-            extras.push(format!("run mode {}", self.runmode));
-        }
-        if !extras.is_empty() {
-            write!(f, " with {}", oxford_list(&extras))?;
-        }
-        writeln!(f, ":")?;
-
-        if !self.filters.is_empty() {
-            let filter_strs: Vec<String> = self
-                .filters
-                .iter()
-                .map(|filter| filter_to_lowerform(filter))
-                .collect();
-            write!(f, "(default filters {})\n\n", oxford_list(&filter_strs))?;
-        } else {
-            writeln!(f)?;
-        }
-
-        let stagestrs: Vec<String> = self
-            .stages
-            .iter()
-            .enumerate()
-            .map(|(i, stage)| {
-                let stage_num = stage.index.unwrap_or((i + 1) as i64);
-                let stage_info = stage.info_str(Some(stage_num));
-                stage_info
-                    .lines()
-                    .map(|line| format!("  {}", line))
-                    .collect::<Vec<String>>()
-                    .join("\n")
-            })
-            .collect();
-
-        write!(f, "{}", stagestrs.join("\n"))?;
-        Ok(())
+        let lines = self.info_lines(None, None, None);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        write!(f, "{}", text.join("\n"))
     }
 }
 
 impl Protocol {
+    /// Render display-compatible lines, marking a one-based run position.
+    pub fn info_lines(
+        &self,
+        current_stage: Option<i64>,
+        current_step: Option<i64>,
+        current_cycle: Option<i64>,
+    ) -> Vec<ProtocolLine> {
+        let view = self.view(current_stage, current_step, current_cycle);
+        let mut out = Vec::new();
+
+        let mut header = format!("Run Protocol {}", view.name);
+        if !view.details.is_empty() {
+            header.push_str(&format!(" with {}", oxford_list(&view.details)));
+        }
+        header.push(':');
+        out.push(ProtocolLine {
+            text: header,
+            current: false,
+        });
+
+        if let Some(filters) = view.default_filters {
+            out.push(ProtocolLine {
+                text: format!("(default filters {filters})"),
+                current: false,
+            });
+        }
+        out.push(ProtocolLine {
+            text: String::new(),
+            current: false,
+        });
+
+        for stage in view.stages {
+            out.extend(stage.lines(true).into_iter().map(|line| ProtocolLine {
+                text: format!("  {}", line.text),
+                current: line.current,
+            }));
+        }
+
+        out
+    }
+
+    /// Build a structured view, marking a one-based run position.
+    pub fn view(
+        &self,
+        current_stage: Option<i64>,
+        current_step: Option<i64>,
+        current_cycle: Option<i64>,
+    ) -> ProtocolView {
+        let mut details = Vec::new();
+        if self.volume != 0.0 {
+            details.push(format!("sample volume {} µL", self.volume));
+        }
+        if !self.runmode.is_empty() {
+            details.push(format!("run mode {}", self.runmode));
+        }
+
+        let default_filters = if self.filters.is_empty() {
+            None
+        } else {
+            let filter_strs: Vec<String> = self
+                .filters
+                .iter()
+                .map(|f| filter_to_lowerform(f))
+                .collect();
+            Some(oxford_list(&filter_strs))
+        };
+
+        let stages = self
+            .stages
+            .iter()
+            .enumerate()
+            .map(|(i, stage)| {
+                let number = stage.index.unwrap_or((i + 1) as i64);
+                stage.view(number, current_stage, current_step, current_cycle)
+            })
+            .collect();
+
+        ProtocolView {
+            name: self.name.clone(),
+            details,
+            default_filters,
+            stages,
+        }
+    }
+
     pub fn from_scpicommand(cmd: &Command) -> Result<Protocol, ProtocolParseError> {
         let protocol_string = command_to_string(cmd);
         let cmd_name = get_command_name(cmd);
@@ -1577,7 +1484,7 @@ impl Protocol {
             });
         }
 
-        let name = extract_string(&cmd.args[0], cmd)?;
+        let name = extract_name(&cmd.args[0], cmd)?;
 
         if cmd.args.len() < 2 {
             return Err(ProtocolParseError::MissingField {
@@ -1806,7 +1713,7 @@ impl HACFILT {
         };
         let mut parts = vec!["HACFILT".to_string()];
         for f in filters {
-            parts.push(f.clone());
+            parts.push(quote_string_if_needed(f));
         }
         let base = parts.join(" ");
         if self.filters.is_empty() && !self.default_filters.is_empty() {
@@ -1831,7 +1738,7 @@ impl Step {
             increment: self.temp_increment,
             incrementcycle: self.temp_incrementcycle,
             incrementstep: self.temp_incrementpoint.unwrap_or(self.repeat + 1),
-            rate: 100.0,
+            rate: self.ramp_rate,
             cover: None,
         };
         body.push_str(&ramp.to_scpi_string());
@@ -1930,7 +1837,7 @@ impl Stage {
             parts.push(format!("-repeat={}", self.repeat));
         }
         parts.push(format!("{}", stage_index));
-        parts.push(label);
+        parts.push(quote_string_as_string(&label));
         let wrapped = format!(
             "<multiline.stage>\n{}</multiline.stage>",
             indent_text(&step_strs, "\t")
@@ -1945,8 +1852,11 @@ impl Protocol {
     pub fn to_scpi_string(&self) -> String {
         let mut parts = vec!["PROTOCOL".to_string()];
         parts.push(format!("-volume={}", format_scpi_number(self.volume)));
-        parts.push(format!("-runmode={}", self.runmode));
-        parts.push(self.name.clone());
+        parts.push(format!(
+            "-runmode={}",
+            quote_string_if_needed(&self.runmode)
+        ));
+        parts.push(quote_string_as_string(&self.name));
 
         let mut stages_str = String::new();
 
@@ -2359,6 +2269,7 @@ impl Protocol {
                                     StageStep::Standard(Step {
                                         time: rs.hold_time,
                                         temperature: rs.temperatures,
+                                        ramp_rate: 100.0,
                                         collect: Some(rs.collection_flag),
                                         temp_increment: if stage_auto_delta {
                                             rs.ext_temperature
@@ -2375,7 +2286,7 @@ impl Protocol {
                                         time_incrementcycle: etc,
                                         time_incrementpoint: Some(1),
                                         filters: vec![],
-                                        pcr: true,
+                                        pcr: false,
                                         quant: true,
                                         tiff: false,
                                         repeat: 1,
@@ -2487,69 +2398,12 @@ impl Protocol {
 
     /// Extract QSLibProtocolCommand text from qsl-tcprotocol.xml.
     pub fn parse_qsl_tcprotocol_command(xml: &str) -> Option<String> {
-        Self::extract_qsl_element(xml, "QSLibProtocolCommand")
+        qslib_core::protocol_validation::scpi_from_qsl_xml(xml)
     }
 
     /// Extract MachineConnection TOML from qsl-tcprotocol.xml.
     pub fn parse_qsl_machine_connection(xml: &str) -> Option<String> {
-        Self::extract_qsl_element(xml, "MachineConnection")
-    }
-
-    /// Helper: extract text content of a named element from XML, resolving entity references.
-    fn extract_qsl_element(xml: &str, element_name: &str) -> Option<String> {
-        use quick_xml::events::Event;
-        use quick_xml::reader::Reader;
-
-        let mut reader = Reader::from_str(xml);
-        let mut in_target = false;
-        let mut text_buf = String::new();
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Eof) => break,
-                Ok(Event::Start(ref e)) => {
-                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    if tag == element_name {
-                        in_target = true;
-                        text_buf.clear();
-                    }
-                }
-                Ok(Event::Text(ref e)) if in_target => {
-                    let raw = std::str::from_utf8(e.as_ref()).unwrap_or_default();
-                    text_buf.push_str(raw);
-                }
-                Ok(Event::GeneralRef(ref e)) if in_target => {
-                    // Resolve standard XML entity references
-                    let name = std::str::from_utf8(e.as_ref()).unwrap_or_default();
-                    match name {
-                        "lt" => text_buf.push('<'),
-                        "gt" => text_buf.push('>'),
-                        "amp" => text_buf.push('&'),
-                        "quot" => text_buf.push('"'),
-                        "apos" => text_buf.push('\''),
-                        _ => {
-                            // Unknown entity, preserve as-is
-                            text_buf.push('&');
-                            text_buf.push_str(name);
-                            text_buf.push(';');
-                        }
-                    }
-                }
-                Ok(Event::End(ref e)) if in_target => {
-                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    if tag == element_name {
-                        if !text_buf.trim().is_empty() {
-                            return Some(text_buf);
-                        }
-                        in_target = false;
-                    }
-                }
-                Ok(Event::End(_)) => {}
-                Err(_) => break,
-                _ => {}
-            }
-        }
-        None
+        qslib_core::protocol_validation::xml_element_text(xml, "MachineConnection")
     }
 }
 
@@ -3085,6 +2939,7 @@ mod tests {
         let step = Step {
             time: 60,
             temperature: vec![60.0; 6],
+            ramp_rate: 100.0,
             collect: Some(false),
             temp_increment: 0.0,
             temp_incrementcycle: 2,
@@ -3111,6 +2966,7 @@ mod tests {
         let step = Step {
             time: 120,
             temperature: vec![53.0; 6],
+            ramp_rate: 100.0,
             collect: Some(true),
             temp_increment: 0.0,
             temp_incrementcycle: 2,
@@ -3139,6 +2995,7 @@ mod tests {
         let step = Step {
             time: 60,
             temperature: vec![60.0; 6],
+            ramp_rate: 100.0,
             collect: Some(false),
             temp_increment: 0.0,
             temp_incrementcycle: 2,
@@ -3186,6 +3043,111 @@ mod tests {
         assert!(display.contains("Run Protocol test_protocol"));
         assert!(display.contains("sample volume 50 µL"));
         assert!(display.contains("run mode standard"));
+    }
+
+    fn join_lines(lines: &[ProtocolLine]) -> String {
+        lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn test_info_lines_matches_display() {
+        let single = "PROTOCOL -volume=50.0 -runmode=standard p <multiline.protocol>\n\tSTAGE 1 _HOLD <multiline.stage>\n\t\tSTEP 1 <multiline.step>\n\t\t\tRAMP 60.0 60.0 60.0 60.0 60.0 60.0\n\t\t\tHOLD 60\n\t\t</multiline.step>\n\t</multiline.stage>\n</multiline.protocol>";
+        let multi = "PROT -volume=25 -runmode=standard qpcr <multiline.protocol>\n\tSTAGE 1 _HOLD <multiline.stage>\n\t\tSTEP 1 <multiline.step>\n\t\t\tRAMP 95\n\t\t\tHOLD 120\n\t\t</multiline.step>\n\t</multiline.stage>\n\tSTAGE -repeat=40 2 _CYCLE <multiline.stage>\n\t\tSTEP 1 <multiline.step>\n\t\t\tRAMP 95\n\t\t\tHOLD 15\n\t\t</multiline.step>\n\t\tSTEP 2 <multiline.step>\n\t\t\tRAMP 60\n\t\t\tHACFILT x1-m4\n\t\t\tHOLDANDCOLLECT 60\n\t\t</multiline.step>\n\t</multiline.stage>\n</multiline.protocol>";
+
+        for s in [single, multi] {
+            let cmd = Command::try_from(s).expect("parse command");
+            let protocol = Protocol::from_scpicommand(&cmd).expect("parse protocol");
+            assert_eq!(
+                join_lines(&protocol.info_lines(None, None, None)),
+                format!("{}", protocol),
+                "info_lines drifted from Display for:\n{}",
+                s
+            );
+        }
+
+        let cmd = Command::try_from(multi).expect("parse command");
+        let mut with_filters = Protocol::from_scpicommand(&cmd).expect("parse protocol");
+        with_filters.filters = vec!["x1-m4".to_string(), "x4-m5".to_string()];
+        let joined = join_lines(&with_filters.info_lines(None, None, None));
+        assert!(joined.contains("(default filters x1-m4 and x4-m5)"));
+        assert_eq!(joined, format!("{}", with_filters));
+    }
+
+    #[test]
+    fn test_info_lines_highlight() {
+        let multi = "PROT -volume=25 -runmode=standard qpcr <multiline.protocol>\n\tSTAGE 1 _HOLD <multiline.stage>\n\t\tSTEP 1 <multiline.step>\n\t\t\tRAMP 95\n\t\t\tHOLD 120\n\t\t</multiline.step>\n\t</multiline.stage>\n\tSTAGE -repeat=40 2 _CYCLE <multiline.stage>\n\t\tSTEP 1 <multiline.step>\n\t\t\tRAMP 95\n\t\t\tHOLD 15\n\t\t</multiline.step>\n\t\tSTEP 2 <multiline.step>\n\t\t\tRAMP 60\n\t\t\tHACFILT x1-m4\n\t\t\tHOLDANDCOLLECT 60\n\t\t</multiline.step>\n\t</multiline.stage>\n</multiline.protocol>";
+        let cmd = Command::try_from(multi).expect("parse command");
+        let protocol = Protocol::from_scpicommand(&cmd).expect("parse protocol");
+
+        let lines = protocol.info_lines(Some(2), Some(2), Some(12));
+
+        let current: Vec<&ProtocolLine> = lines.iter().filter(|l| l.current).collect();
+        assert_eq!(current.len(), 2);
+        assert!(current[0].text.contains("Stage with 40 cycles"));
+        assert!(current[0].text.contains("cycle 12/40"));
+        assert!(current[1].text.contains("60.00°C for 60s/cycle"));
+
+        assert!(lines
+            .iter()
+            .any(|l| l.text.contains("Stage with 1 cycle") && !l.current));
+        assert!(lines
+            .iter()
+            .any(|l| l.text.contains("95.00°C for 15s/cycle") && !l.current));
+
+        assert!(protocol
+            .info_lines(Some(0), None, None)
+            .iter()
+            .all(|l| !l.current));
+    }
+
+    #[test]
+    fn test_view() {
+        let multi = "PROT -volume=25 -runmode=standard qpcr <multiline.protocol>\n\tSTAGE 1 _HOLD <multiline.stage>\n\t\tSTEP 1 <multiline.step>\n\t\t\tRAMP 95\n\t\t\tHOLD 120\n\t\t</multiline.step>\n\t</multiline.stage>\n\tSTAGE -repeat=40 2 _CYCLE <multiline.stage>\n\t\tSTEP 1 <multiline.step>\n\t\t\tRAMP 95\n\t\t\tHOLD 15\n\t\t</multiline.step>\n\t\tSTEP 2 <multiline.step>\n\t\t\tRAMP 60\n\t\t\tHACFILT x1-m4\n\t\t\tHOLDANDCOLLECT 60\n\t\t</multiline.step>\n\t</multiline.stage>\n</multiline.protocol>";
+        let cmd = Command::try_from(multi).expect("parse command");
+        let protocol = Protocol::from_scpicommand(&cmd).expect("parse protocol");
+
+        let view = protocol.view(Some(2), Some(2), Some(12));
+        assert_eq!(view.name, "qpcr");
+        assert_eq!(
+            view.details,
+            vec![
+                "sample volume 25 µL".to_string(),
+                "run mode standard".to_string()
+            ]
+        );
+        assert_eq!(view.default_filters, None);
+        assert_eq!(view.stages.len(), 2);
+
+        let s1 = &view.stages[0];
+        assert_eq!(s1.number, 1);
+        assert_eq!(s1.summary, "Stage with 1 cycle (total duration 120s)");
+        assert!(!s1.current);
+        assert_eq!(s1.cycle, None);
+        assert_eq!(s1.steps.len(), 1);
+        assert_eq!(s1.steps[0].text, "95.00°C for 120s/cycle");
+        assert!(!s1.steps[0].current);
+
+        let s2 = &view.stages[1];
+        assert_eq!(s2.number, 2);
+        assert_eq!(s2.summary, "Stage with 40 cycles (total duration 50m)");
+        assert!(s2.current);
+        assert_eq!(s2.cycle, Some("cycle 12/40".to_string()));
+        assert_eq!(s2.steps.len(), 2);
+        assert_eq!(s2.steps[0].text, "95.00°C for 15s/cycle");
+        assert!(!s2.steps[0].current);
+        assert_eq!(s2.steps[1].text, "60.00°C for 60s/cycle (collects x1-m4)");
+        assert!(s2.steps[1].current);
+
+        let idle = protocol.view(None, None, None);
+        assert!(idle.stages.iter().all(|s| !s.current && s.cycle.is_none()));
+        assert!(idle
+            .stages
+            .iter()
+            .all(|s| s.steps.iter().all(|st| !st.current)));
     }
 
     /// Test Ramp with temperature list parsing (comma-separated string)
@@ -3418,6 +3380,7 @@ mod tests {
         let step = Step {
             time: 60,
             temperature: vec![80.0; 6],
+            ramp_rate: 100.0,
             collect: Some(false),
             temp_increment: -1.0,
             temp_incrementcycle: 2,
@@ -3594,6 +3557,15 @@ mod tests {
     }
 
     #[test]
+    fn test_ramp_rate_parse_and_serialization_roundtrip() {
+        let command = Command::try_from("RAMP -rate=37.5 60").unwrap();
+        let parsed = Ramp::from_scpicommand(&command).unwrap();
+        let ramp = parsed.as_any().downcast_ref::<Ramp>().unwrap();
+        assert_eq!(ramp.rate, 37.5);
+        assert_eq!(ramp.to_scpi_string(), "RAMP -rate=37.5 60 60 60 60 60 60\n");
+    }
+
+    #[test]
     fn test_ramp_serialization_float_temps() {
         let ramp = Ramp {
             temperature: vec![51.2, 50.84, 50.48, 50.12, 49.76, 49.4],
@@ -3680,6 +3652,7 @@ mod tests {
         let step = Step {
             time: 300,
             temperature: vec![80.0; 6],
+            ramp_rate: 100.0,
             collect: Some(false),
             temp_increment: 0.0,
             temp_incrementcycle: 2,
@@ -3707,6 +3680,7 @@ mod tests {
         let step = Step {
             time: 120,
             temperature: vec![53.0; 6],
+            ramp_rate: 100.0,
             collect: Some(true),
             temp_increment: 0.0,
             temp_incrementcycle: 2,
@@ -3752,6 +3726,7 @@ mod tests {
 
         // Serialize
         let serialized = protocol.to_scpi_string();
+        assert_server_accepts(&serialized);
 
         // Parse again
         let cmd2 =
@@ -3838,6 +3813,7 @@ mod tests {
 
         // Serialize with Rust
         let serialized = protocol.to_scpi_string();
+        assert_server_accepts(&serialized);
 
         // Parse the re-serialized string
         let cmd2 = Command::try_from(serialized.as_str()).expect("Failed to parse re-serialized");
@@ -3937,6 +3913,7 @@ mod tests {
 
         // Serialize and re-parse
         let serialized = protocol.to_scpi_string();
+        assert_server_accepts(&serialized);
         assert!(serialized.contains("qslib:default_filters"));
 
         let cmd2 = Command::try_from(serialized.as_str()).expect("Failed to parse re-serialized");
@@ -3989,6 +3966,7 @@ mod tests {
                 steps: vec![StageStep::Standard(Step {
                     time: 60,
                     temperature: vec![25.0; 6],
+                    ramp_rate: 100.0,
                     collect: Some(false),
                     temp_increment: 0.0,
                     temp_incrementcycle: 2,
@@ -4041,6 +4019,7 @@ mod tests {
                 steps: vec![StageStep::Standard(Step {
                     time: 30,
                     temperature: vec![60.0; 6],
+                    ramp_rate: 100.0,
                     collect: Some(true),
                     temp_increment: 0.0,
                     temp_incrementcycle: 2,
@@ -4084,6 +4063,7 @@ mod tests {
                 steps: vec![StageStep::Standard(Step {
                     time: 30,
                     temperature: vec![75.0; 6],
+                    ramp_rate: 100.0,
                     collect: Some(true),
                     temp_increment: 0.0,
                     temp_incrementcycle: 2,
@@ -4262,6 +4242,7 @@ mod tests {
                     steps: vec![StageStep::Standard(Step {
                         time: 120,
                         temperature: vec![95.0; 6],
+                        ramp_rate: 100.0,
                         collect: Some(false),
                         temp_increment: 0.0,
                         temp_incrementcycle: 2,
@@ -4285,6 +4266,7 @@ mod tests {
                     steps: vec![StageStep::Standard(Step {
                         time: 30,
                         temperature: vec![60.0; 6],
+                        ramp_rate: 100.0,
                         collect: Some(true),
                         temp_increment: 0.5,
                         temp_incrementcycle: 3,
@@ -4333,6 +4315,9 @@ mod tests {
                 .temp_increment,
             0.5
         );
+        for stage in &parsed.stages {
+            assert!(!stage.steps[0].as_standard().unwrap().pcr);
+        }
     }
 
     #[test]
@@ -4369,13 +4354,6 @@ port = 7443
     }
 
     #[test]
-    fn test_extract_qsl_element_entities() {
-        let xml = r#"<Root><Cmd>hello &lt;world&gt; end</Cmd></Root>"#;
-        let result = Protocol::extract_qsl_element(xml, "Cmd");
-        assert_eq!(result, Some("hello <world> end".to_string()));
-    }
-
-    #[test]
     fn test_parse_filter_for_xml() {
         assert_eq!(parse_filter_for_xml("x4-m4"), ("x4".into(), "m4".into()));
         assert_eq!(
@@ -4390,6 +4368,28 @@ port = 7443
     // =====================================================================
     // CustomStep tests
     // =====================================================================
+
+    /// A step parsed inside a stage is the same as the step parsed on its own, and a
+    /// HOLD without a time is kept as a custom step rather than dropped.
+    #[test]
+    fn test_stage_and_step_parse_steps_alike() {
+        let step = "STEP -repeat=2 1 <multiline.step>\n\t\t\tRAMP -increment=-0.5 -incrementstep=2 -rate=50 60\n\t\t\tHACFILT m4,x1,quant x3-m5\n\t\t\tHOLDANDCOLLECT -increment=3 -tiff=True -pcr=True 30\n\t\t</multiline.step>";
+        let stage = format!(
+            "STAGE 1 STAGE_1 <multiline.stage>\n\t\t{step}\n\t\tSTEP 2 <multiline.step>\n\t\t\tRAMP 60\n\t\t\tHOLD\n\t\t</multiline.step>\n\t</multiline.stage>"
+        );
+        let alone = Step::from_scpicommand(&Command::try_from(step).unwrap()).unwrap();
+        let alone = alone.as_any().downcast_ref::<Step>().unwrap();
+        let parsed = Stage::from_scpicommand(&Command::try_from(stage.as_str()).unwrap()).unwrap();
+        assert_eq!(parsed.steps.len(), 2);
+        assert_eq!(
+            format!("{:?}", parsed.steps[0].as_standard().unwrap()),
+            format!("{alone:?}")
+        );
+        assert_eq!(alone.ramp_rate, 50.0);
+        assert_eq!(alone.temp_incrementpoint, Some(2));
+        assert!(alone.tiff && alone.pcr);
+        assert!(matches!(&parsed.steps[1], StageStep::Custom(cmds) if cmds.len() == 2));
+    }
 
     #[test]
     fn test_custom_step_scpi_roundtrip() {
@@ -4428,6 +4428,8 @@ port = 7443
 
         // Serialize and re-parse
         let serialized = protocol.to_scpi_string();
+        // qslib-server accepts only standard stages and steps.
+        assert!(server_validator(&serialized).is_err());
         assert!(serialized.contains("LAMP"));
         assert!(serialized.contains("WAITFOR"));
 
@@ -4490,6 +4492,7 @@ port = 7443
                 steps: vec![StageStep::Standard(Step {
                     time: 60,
                     temperature: vec![60.0; 6],
+                    ramp_rate: 100.0,
                     collect: Some(false),
                     temp_increment: 0.0,
                     temp_incrementcycle: 2,
@@ -4522,6 +4525,8 @@ port = 7443
         assert!(!protocol.postrun.is_empty());
 
         let serialized = protocol.to_scpi_string();
+        // qslib-server accepts only standard stages and steps.
+        assert!(server_validator(&serialized).is_err());
         assert!(serialized.contains("PRERUN"));
         assert!(serialized.contains("POSTRUN"));
 
@@ -4532,5 +4537,171 @@ port = 7443
         assert!(!protocol2.prerun.is_empty());
         assert!(!protocol2.postrun.is_empty());
         assert_eq!(protocol2.stages.len(), 1);
+    }
+
+    /// Run serialized output through the validator qslib-server applies to protocols.
+    fn server_validator(
+        scpi: &str,
+    ) -> Result<
+        qslib_core::protocol_validation::ProtocolDefinition,
+        qslib_core::protocol_validation::ProtocolError,
+    > {
+        qslib_core::protocol_validation::ProtocolDefinition::new(scpi.to_owned())
+    }
+
+    fn assert_server_accepts(scpi: &str) {
+        if let Err(error) = server_validator(scpi) {
+            panic!("qslib-server would refuse {scpi:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_ramp_rate_output_passes_server_validator() {
+        let mut protocol = labelled_protocol("ramp-test", None);
+        let second = protocol.stages[0].steps[0].clone();
+        protocol.stages[0].steps.push(second);
+        if let StageStep::Standard(step) = &mut protocol.stages[0].steps[1] {
+            step.ramp_rate = 37.5;
+            step.collect = Some(false);
+        }
+        let serialized = protocol.to_scpi_string();
+        assert!(serialized.contains("RAMP -rate=37.5 "));
+        assert_server_accepts(&serialized);
+        assert_eq!(
+            roundtrip(&protocol).stages[0].steps[1]
+                .as_standard()
+                .unwrap()
+                .ramp_rate,
+            37.5
+        );
+        assert!(protocol.to_string().contains("37.5% ramp rate"));
+    }
+
+    /// Build a one-stage protocol with the given name and stage label.
+    fn labelled_protocol(name: &str, label: Option<&str>) -> Protocol {
+        Protocol {
+            stages: vec![Stage {
+                steps: vec![StageStep::Standard(Step {
+                    time: 60,
+                    temperature: vec![60.0; 6],
+                    collect: Some(true),
+                    temp_increment: 0.0,
+                    temp_incrementcycle: 2,
+                    temp_incrementpoint: None,
+                    time_increment: 0,
+                    time_incrementcycle: 2,
+                    time_incrementpoint: None,
+                    filters: vec!["x4-m4".to_string()],
+                    pcr: false,
+                    quant: true,
+                    tiff: false,
+                    repeat: 1,
+                    ramp_rate: 100.0,
+                    default_filters: vec![],
+                })],
+                repeat: 1,
+                index: Some(1),
+                label: label.map(|s| s.to_string()),
+                default_filters: vec![],
+            }],
+            name: name.to_string(),
+            volume: 50.0,
+            runmode: "standard".to_string(),
+            filters: vec!["x4-m4".to_string()],
+            covertemperature: 105.0,
+            prerun: vec![],
+            postrun: vec![],
+        }
+    }
+
+    fn roundtrip(protocol: &Protocol) -> Protocol {
+        let serialized = protocol.to_scpi_string();
+        let cmd = Command::try_from(serialized.as_str())
+            .unwrap_or_else(|e| panic!("could not parse {:?}: {:?}", serialized, e));
+        Protocol::from_scpicommand(&cmd)
+            .unwrap_or_else(|e| panic!("could not parse {:?}: {:?}", serialized, e))
+    }
+
+    /// Labels that need quoting must survive serialization and re-parsing.  Whitespace
+    /// in a label is discouraged, but it must not produce malformed SCPI.
+    #[test]
+    fn test_stage_label_quoting_roundtrip() {
+        for label in [
+            "STAGE_1",
+            "_HOLD_1",
+            "80 C for 12 min; four x4-m4 points",
+            "a \"quoted\" label",
+            "hash#label",
+            "tab\tlabel",
+            "2",
+            "on",
+            "1.5",
+            "Étape 1",
+            "back\\slash",
+            "trailing slash\\",
+        ] {
+            let protocol = labelled_protocol("label-test", Some(label));
+            let serialized = protocol.to_scpi_string();
+            assert_eq!(
+                server_validator(&serialized).is_ok(),
+                qslib_core::protocol_validation::stage_label(label).is_ok(),
+                "server and stage label rule disagree on {:?}",
+                label
+            );
+            let first_line = serialized.lines().next().unwrap();
+            assert!(
+                first_line.ends_with("<multiline.protocol>"),
+                "label {:?} displaced the protocol body: {:?}",
+                label,
+                first_line
+            );
+            let back = roundtrip(&protocol);
+            assert_eq!(
+                back.stages[0].label.as_deref(),
+                Some(label),
+                "label {:?} did not survive the round trip",
+                label
+            );
+            assert_eq!(back.stages[0].steps.len(), 1);
+        }
+    }
+
+    /// Protocol names have the same requirement.
+    #[test]
+    fn test_protocol_name_quoting_roundtrip() {
+        for name in [
+            "Prot_1",
+            "a protocol name",
+            "20200220",
+            "name#with-hash",
+            "off",
+        ] {
+            let protocol = labelled_protocol(name, None);
+            let back = roundtrip(&protocol);
+            assert_eq!(back.name, name, "name {:?} did not survive", name);
+        }
+    }
+
+    /// Conventional labels must not gain quotes, so that output stays as before.
+    #[test]
+    fn test_conventional_label_not_quoted() {
+        let protocol = labelled_protocol("test_protocol", Some("_HOLD_1"));
+        let serialized = protocol.to_scpi_string();
+        assert_server_accepts(&serialized);
+        assert!(serialized.contains("STAGE 1 _HOLD_1 <multiline.stage>"));
+        assert!(serialized.contains("PROTOCOL -volume=50 -runmode=standard test_protocol"));
+    }
+
+    /// A label with no explicit value falls back to STAGE_<index>, unquoted.
+    #[test]
+    fn test_default_label_not_quoted() {
+        let protocol = labelled_protocol("test_protocol", None);
+        let serialized = protocol.to_scpi_string();
+        assert_server_accepts(&serialized);
+        assert!(serialized.contains("STAGE 1 STAGE_1 <multiline.stage>"));
+        assert_eq!(
+            roundtrip(&protocol).stages[0].label.as_deref(),
+            Some("STAGE_1")
+        );
     }
 }

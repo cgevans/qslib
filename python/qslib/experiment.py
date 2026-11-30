@@ -7,16 +7,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import tempfile
 import warnings
 import polars as pl
 import xml.etree.ElementTree as ET
 import zipfile
+from copy import deepcopy
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timezone
 from glob import glob
@@ -25,6 +29,7 @@ from typing import (
     IO,
     TYPE_CHECKING,
     Any,
+    Callable,
     Collection,
     List,
     Literal,
@@ -42,12 +47,12 @@ import pandas as pd
 import toml as toml
 
 from qslib.plate_setup import PlateSetup, _SampleWellsView
-from qslib.scpi_commands import AccessLevel
+from qslib.scpi_commands import AccessLevel, NoMatch, quote_string_if_needed, specialize_command_error
 
-from ._util import _nowuuid, _pp_seqsliceint, _set_or_create, cached_method
+from ._util import ACQUISITION_IMAGE_DIR, _nowuuid, _pp_seqsliceint, _set_or_create, cached_method, in_folder
 from ._qslib import RunLogInfo, EdsArchive
 from .processors import PolarsProcessor, polars_process
-from ._qslib import RunStatus
+from ._qslib import CommandError, CommandResponseError, ErrorLogEntry, RunStatus
 from .data import (
     FilterSet,
     _filterdata_df_v2,
@@ -55,9 +60,13 @@ from .data import (
     _parse_multicomponent_data_v1,
     _parse_multicomponent_data_v2,
 )
-from .machine import Machine
+from . import _experiment_server, _machine_server
+from .machine import ZIPREAD_MAX_NAMES, Machine, _files_in_listing, _missing_filename
+from . import _transfer
+from .machine import FileListInfo
+from .server import ProgressCallback, ServerError
 from .processors import NormRaw
-from .protocol import Protocol, Stage, Step
+from .protocol import Protocol, Stage, Step, check_runnable_protocol_name
 from .version import __version__
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -65,7 +74,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from matplotlib.lines import Line2D
     import polars as pl
 
-# Let's just assume all of these are problematic, for now.
+# InstrumentServer rejects these characters in experiment names.
 INVALID_NAME_RE = re.compile(r"[\[\]{}!/:;@&=+$,?#|\\]")
 
 
@@ -78,14 +87,137 @@ def _safe_exp_name(name: str) -> str:
     return name.replace(" ", "_")
 
 
-def _safe_extractall(z: zipfile.ZipFile, path: str | os.PathLike[str]) -> None:
-    """Extract all members from a ZIP file, validating paths to prevent traversal attacks."""
+def _completed_uncollected(info: Mapping[str, Any]) -> bool:
+    """Whether an ``EXP:LIST? -verbose`` entry is a completed run folder not yet collected.
+
+    *LLM-written.*
+    """
+    return str(info.get("state", "")).lower() == "completed" and str(info.get("collected", "")).lower() != "true"
+
+
+def _parse_next_rp(msglog: bytes) -> tuple[str, dict[str, str]] | None:
+    """Parse the first ``NEXT RP`` command in ``messages.log``.
+
+    *LLM-written.*
+
+    Return the protocol name and any preceding ``-key=value`` options, with
+    lowercased keys, or ``None`` if the line or its protocol name cannot be read.
+    """
+    m = re.search(rb"NEXT RP (.*)$", msglog, re.IGNORECASE | re.MULTILINE)
+    if not m:
+        return None
+    try:
+        tokens = shlex.split(m[1].decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    opts: dict[str, str] = {}
+    for token in tokens:
+        if token.startswith("-") and "=" in token:
+            key, value = token[1:].split("=", 1)
+            opts[key.lower()] = value
+        else:
+            return token, opts
+    return None
+
+
+def _images_option(include_images: bool | None) -> dict[str, bool]:
+    """Pass ``include_images`` through unless it is ``None``.
+
+    *LLM-written.*
+    """
+    return {} if include_images is None else {"include_images": include_images}
+
+
+def _safe_extractall(z: zipfile.ZipFile, path: str | os.PathLike[str], include_images: bool = True) -> None:
+    """Extract members from a ZIP file, validating paths to prevent traversal attacks.
+
+    *LLM-written.*
+
+    With ``include_images=False``, acquisition images are left out.
+    """
     target = Path(path).resolve()
     for member in z.namelist():
-        member_path = (target / member).resolve()
-        if not str(member_path).startswith(str(target)):
+        if not (target / member).resolve().is_relative_to(target):
             raise ValueError(f"ZIP member {member!r} would extract outside target directory")
-    z.extractall(path)
+    if include_images:
+        z.extractall(path)
+        return
+    z.extractall(path, [member for member in z.namelist() if not in_folder(member, ACQUISITION_IMAGE_DIR)])
+
+
+def _download_run_folder(
+    machine: Machine,
+    name: str,
+    exp: Experiment,
+    *,
+    method: Literal["files", "zip"],
+    include_images: bool,
+) -> None:
+    """Copy a run folder from the machine and load it into ``exp``.
+
+    *LLM-written.*
+
+    Over qslib-server, request an archive without images, then download any
+    requested images separately without compression. Over SCPI, ``"files"``
+    copies files as :meth:`Experiment.sync_from_machine` does, and ``"zip"``
+    uses ``ZIPREAD?``. If the folder contains images and they are excluded,
+    pass only the other file names to ``ZIPREAD?``. Use ``"files"`` instead
+    if that list exceeds ``ZIPREAD_MAX_NAMES``.
+
+    A missing run folder raises :class:`FileNotFoundError`.
+    """
+    dest = exp._dir_base
+    if machine.backend == "qslib":
+        machine.download_dir(name, dest, leaf="EXP", include_images=False)
+        if include_images:
+            _download_images_by_file(machine, name, dest)
+        exp._update_from_files()
+        return
+    if method == "zip":
+        files: list[str] | None = None
+        if not include_images and _has_images(machine, name):
+            files = sorted(machine._dir_file_names(name, "EXP", include_images=False).values())
+            if len(files) > ZIPREAD_MAX_NAMES:
+                method = "files"
+    if method == "zip":
+        with machine.read_dir_as_zip(name, leaf="EXP", files=files) as archive:
+            _safe_extractall(archive, dest, include_images=include_images)
+        exp._update_from_files()
+        return
+    exp._copy_run_folder(machine, name, include_images=include_images)
+
+
+def _has_images(machine: Machine, name: str) -> bool:
+    try:
+        return bool(machine._dir_file_names(f"{name}/{ACQUISITION_IMAGE_DIR}", "EXP", include_images=True))
+    except FileNotFoundError:
+        return False
+
+
+def _download_images_by_file(machine: Machine, name: str, dest: str | os.PathLike[str]) -> None:
+    """Download each acquisition image, skipping files deleted during the copy.
+
+    *LLM-written.*
+    """
+    location = f"experiments:{name}/{ACQUISITION_IMAGE_DIR}"
+    try:
+        listing = machine.list_files(location, verbose=True, recursive=True)
+    except FileNotFoundError:
+        return
+    target = Path(dest).resolve()
+    prefix = f"experiments:{name}/"
+    for entry in listing:
+        if entry["type"] == "folder" or not entry["path"].startswith(prefix):
+            continue
+        relative = entry["path"][len(prefix) :]
+        local = (target / relative).resolve()
+        if not local.is_relative_to(target):
+            raise ValueError(f"File {relative!r} would be written outside the target directory")
+        local.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            machine.download_file(entry["path"], local)
+        except FileNotFoundError:
+            log.info("%s was deleted before it could be copied", entry["path"])
 
 
 TEMPLATE_NAME = "ruo"
@@ -122,6 +254,53 @@ def _empty_stages() -> pl.DataFrame:
             end_seconds=pl.lit(None, dtype=pl.Float64),
         )
     )
+
+
+def _is_missing_location(error: CommandError, location: str) -> bool:
+    """Check whether ``LIST?`` reports the requested location itself as missing.
+
+    *LLM-written.*
+    """
+    if not isinstance(specialize_command_error(error), NoMatch):
+        return False
+    info = error.args[0] if error.args and isinstance(error.args[0], dict) else {}
+    args = info.get("args")
+    missing = str(args.get("location", "")) if isinstance(args, dict) else ""
+    return missing.strip('"').rstrip("/") == location.rstrip("/")
+
+
+def _list_run_folder(machine: Machine, run: str, context: str = "experiments") -> list[FileListInfo]:
+    """List ``<context>:<run>/`` recursively.
+
+    *LLM-written.*
+
+    Raise :class:`FileNotFoundError` if the run folder itself is missing.
+    """
+    location = f"{context}:{run}/"
+    try:
+        return machine.list_files(location, verbose=True, recursive=True)
+    except CommandError as error:
+        if _is_missing_location(error, location):
+            raise FileNotFoundError(location) from error
+        raise
+
+
+def _names_a_folder(error: CommandError) -> bool:
+    """Check whether ``READ?`` failed because the requested path is a directory.
+
+    *LLM-written.*
+    """
+    info = error.args[0] if error.args and isinstance(error.args[0], dict) else {}
+    args = info.get("args")
+    return info.get("error") == "IOError" and isinstance(args, dict) and args.get("message") == "Is a directory"
+
+
+def _run_folder_exists(machine: Machine, run: str, context: str = "experiments") -> bool:
+    try:
+        _list_run_folder(machine, run, context)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 @dataclass
@@ -172,6 +351,51 @@ class MachineBusyError(MachineError):
 
 
 @dataclass
+class MachineInErrorError(MachineError):
+    """The machine is in the Error state, so QSLib refuses to start a run.
+
+    *LLM-written.*
+
+    The instrument reports a nonzero error count (``ERRor?``). The Error
+    state is usually cleared by restarting InstrumentServer.
+
+    Attributes
+    ----------
+    current : RunStatus
+        The run status reported by the machine.
+    errors : list of ErrorLogEntry
+        Up to ten of the most recent fatal errors, or an empty list if the
+        error log could not be read.
+    """
+
+    current: RunStatus
+    errors: list[ErrorLogEntry]
+
+    def __str__(self) -> str:
+        message = (
+            f"Machine {self.host}:{self.port} is in the Error state, and qslib will not start a run "
+            "until the state is cleared, normally by restarting its InstrumentServer."
+        )
+        if self.errors:
+            message += " Fatal errors since the InstrumentServer started:\n" + format_error_log(self.errors)
+        return message
+
+
+def format_error_log(errors: Sequence[ErrorLogEntry], indent: str = "  ") -> str:
+    """Format error log entries one per line, with local times.
+
+    *LLM-written.*
+    """
+    lines = []
+    for entry in errors:
+        if entry.timestamp is None:
+            lines.append(f"{indent}{entry}")
+        else:
+            lines.append(f"{indent}{datetime.fromtimestamp(entry.timestamp):%Y-%m-%d %H:%M:%S} {entry}")
+    return "\n".join(lines)
+
+
+@dataclass
 class AlreadyExistsError(MachineError):
     "A run already exists with the same name."
 
@@ -195,6 +419,24 @@ class AlreadyExistsWorkingError(AlreadyExistsError):
 
 
 @dataclass
+class AlreadyExistsUncollectedError(AlreadyExistsWorkingError):
+    """A completed run with this name is still in ``experiments:`` and has not been collected.
+
+    *LLM-written.*
+    """
+
+    name: str
+
+    def __str__(self) -> str:
+        return (
+            f"Run {self.name} completed, but is still in the machine working directory and has "
+            "not been collected, so its folder may be the only copy of its data.  Collect it "
+            "(for example with `Machine.compile_eds`), or start the run with `overwrite=True` "
+            "to delete it."
+        )
+
+
+@dataclass
 class AlreadyExistsCompleteError(AlreadyExistsError):
     "A run already exists in uncollected (experiment:) with the same name."
 
@@ -205,6 +447,39 @@ class AlreadyExistsCompleteError(AlreadyExistsError):
             f"Run {self.name} is in completed run storage. This may be caused by "
             "a failed previous run.  Start run with `overwrite=True` to overwrite."
         )
+
+
+@dataclass
+class SyncIncompleteError(Exception):
+    """Some files could not be copied by :meth:`Experiment.sync_from_machine`.
+
+    *LLM-written.*
+
+    Files copied successfully are kept and recorded in the transfer receipt.
+    The next sync can skip those that have not changed.
+    """
+
+    name: str
+    failures: dict[str, Exception]
+    """The errors, by path on the machine."""
+
+    def __str__(self) -> str:
+        listed = "; ".join(f"{path}: {error}" for path, error in self.failures.items())
+        return f"{len(self.failures)} file(s) of {self.name} could not be copied: {listed}"
+
+
+@dataclass
+class RunBeingCollectedError(SyncIncompleteError):
+    """The stored EDS file is not ready while the machine collects the run.
+
+    *LLM-written.*
+
+    This is a subclass of :class:`SyncIncompleteError`.
+    Try :meth:`Experiment.sync_from_machine` again later.
+    """
+
+    def __str__(self) -> str:
+        return f"The instrument is collecting {self.name} into its stored EDS file; sync again later."
 
 
 @dataclass
@@ -273,16 +548,15 @@ class Experiment:
 
     Data can be accessed in a few ways:
 
-    The (hopefully) easiest way is with welldata, which has multi-indexes
+    The (hopefully) easiest way is with :attr:`filter_data`, which has multi-indexes
     for both rows and columns.
 
-    >>> exp.welldata.loc[('x1-m4', 4), [('time', 'hours'), ('A05', 'fl')]].plot()
+    >>> trace = exp.filter_data.loc[("x1-m1", 2)]
+    >>> ax = trace.plot(x=("time", "hours"), y=("A5", "fl"))
 
     Or for a temperature curve:
 
-    >>> exp.welldata.loc[('x1-m4', 4), [('A05', 'st'), ('A05', 'fl')]].plot()
-
-    filterdata should still work normally.
+    >>> ax = trace.plot(x=("A5", "st"), y=("A5", "fl"))
 
     Notes
     -----
@@ -304,8 +578,8 @@ class Experiment:
       and trusts the machine's protocol if at all possible, *even for files written by
       AB D&A* (it is stored in the log if the run has started).
     * QSLib will try to write a reasonable XML protocol for AB D&A to see, but it may
-      by an approximation or simply wrong, if the actual protocol can't be expressed there.
-      It will also store the actual protocol in tcprotocol.xml, and its own representation.
+      be an approximation or simply wrong if the actual protocol can't be expressed there.
+      It stores the lossless machine-language protocol separately in qsl-tcprotocol.xml.
     * By default, creating a step with a per-cycle increment in QSLib starts the change
       *on cycle 2*, not cycle 1, as is the default in the software.
     * Immediate pause/resume, mid-run stage addition, and other functions are not supported
@@ -625,6 +899,7 @@ table, th, td {{
     def _populate_folder(self, machine: Machine) -> None:
         tempzip = io.BytesIO()
         self.save_file(tempzip)
+
         exppath = self.runtitle_safe + "/"
         machine.run_command_bytes(
             b"EXP:ZIPWRITE "
@@ -643,6 +918,8 @@ table, th, td {{
     ) -> None:
         """Load the run onto a machine, and start it.
 
+        *Partly LLM-written.*
+
         Parameters
         ----------
         machine
@@ -650,8 +927,17 @@ table, th, td {{
             associated with the run (if any) is used.
         overwrite: bool or "incomplete", optional
             Whether to overwrite files if a run with the same name already exists.
-            If "incomplete", only overwrite if the existing run is an incomplete
-            folder (in the experiments: working directory). By default False.
+
+            * ``False`` (the default) refuses to overwrite anything.
+            * ``"incomplete"`` allows replacing a folder in ``experiments:``
+              unless it belongs to a completed run that has not been collected.
+              It does not replace a stored EDS file.
+            * ``True`` allows replacing both the working folder and any EDS
+              file with this name in ``public_run_complete:``.
+
+            Overwriting deletes the previous run data from the machine, even
+            if there is no other copy. With direct SCPI, an eligible working
+            folder can be deleted before a stored EDS file prevents the start.
         require_exclusive: bool, optional
             Whether to require exclusive access to the machine, by default False.
         require_drawer_check: bool, optional
@@ -660,68 +946,106 @@ table, th, td {{
 
         Raises
         ------
+        MachineInErrorError
+            The machine is in the Error state.
         MachineBusyError
             The machine isn't idle.
-        AlreadyExistsError (either AlreadyExistsWorkingError or AlreadyExistsCompleteError)
-            The machine already has a folder or eds file with this run name.
+        AlreadyExistsError
+            The machine already has a folder or eds file with this run name
+            (:class:`AlreadyExistsWorkingError` or :class:`AlreadyExistsCompleteError`).
+            With ``overwrite="incomplete"``, a completed run that has not
+            been collected raises :class:`AlreadyExistsUncollectedError`,
+            which is a subclass of :class:`AlreadyExistsWorkingError`.
+        ValueError
+            The instrument does not accept the protocol name. See
+            :func:`qslib.protocol.check_runnable_protocol_name`.
+        ServerOutcomeUnknown
+            qslib-server could not confirm the outcome of a requested
+            operation. If the start outcome is unknown, check the machine's
+            run status before trying again.
         """
+        check_runnable_protocol_name(self.protocol.name)
         machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
         log.info("Attempting to start %s on %s.", self.runtitle_safe, machine.host)
 
-        with machine.ensured_connection():
-            # Ensure machine isn't running:
-            if (x := machine.run_status()).state.upper() != "IDLE":
-                raise MachineBusyError(machine, x)
+        if machine.backend == "qslib":
+            _experiment_server.start_run_via_server(
+                self,
+                machine,
+                overwrite=overwrite,
+                require_exclusive=require_exclusive,
+                require_drawer_check=require_drawer_check,
+            )
+            return
 
-            if self.runstate != "INIT":
-                raise AlreadyStartedError(self.runtitle_safe, self.runstate)
+        previous_start = self.runstarttime
+        previous_state = self.runstate
+        started = False
+        try:
+            with machine.ensured_connection():
+                if (status := machine.run_status()).state.upper() == "ERROR":
+                    raise MachineInErrorError(machine, status, machine._fatal_errors_if_readable())
+                if status.state.upper() != "IDLE":
+                    raise MachineBusyError(machine, status)
+                if self.runstate != "INIT":
+                    raise AlreadyStartedError(self.runtitle_safe, self.runstate)
 
-            with machine.at_access(AccessLevel.Controller, exclusive=require_exclusive):
-                # Check existence of previous run folder in experiments:
-                if self.runtitle_safe + "/" in machine.run_command("EXP:LIST?"):
-                    if not overwrite:
-                        raise AlreadyExistsWorkingError(machine, self.runtitle_safe)
-                    else:
-                        log.warning(f"Found incomplete run folder, deleting per overwrite={overwrite}.")
-                        machine.run_command(f"EXP:DELETE {self.runtitle_safe}")
+                with machine.at_access(AccessLevel.Controller, exclusive=require_exclusive):
+                    working = [
+                        info
+                        for info in machine.list_files("", leaf="EXP", verbose=True)
+                        if info["path"] == self.runtitle_safe and info["type"] == "folder"
+                    ]
+                    if working:
+                        if not overwrite:
+                            raise AlreadyExistsWorkingError(machine, self.runtitle_safe)
+                        if overwrite == "incomplete" and _completed_uncollected(working[0]):
+                            raise AlreadyExistsUncollectedError(machine, self.runtitle_safe)
+                        log.warning("Deleting incomplete run %s", self.runtitle_safe)
+                        # REMove takes a glob pattern; "[*]" matches only a literal "*".
+                        pattern = self.runtitle_safe.replace("*", "[*]")
+                        machine.run_command(f"EXP:REMove -recursive -ignoreMissing <quote>{pattern}</quote>")
 
-                # Check existence of previous completed run:
-                compl_runs = machine.list_files("public_run_complete:", verbose=False)
-                reds = f"public_run_complete:{self.runtitle_safe}.eds"
-                if reds in compl_runs:
-                    if (not overwrite) or (overwrite == "incomplete"):
-                        raise AlreadyExistsCompleteError(machine, self.runtitle_safe)
-                    else:
-                        log.warning(f"Found complete run, but overwriting per overwrite={overwrite}.")
-                        machine.run_command(f"FILE:REMOVE {reds}")
+                    complete_path = f"public_run_complete:{self.runtitle_safe}.eds"
+                    if complete_path in machine.list_files("public_run_complete:", verbose=False):
+                        if not overwrite or overwrite == "incomplete":
+                            raise AlreadyExistsCompleteError(machine, self.runtitle_safe)
+                        log.warning("Deleting completed run %s", self.runtitle_safe)
+                        machine.run_command(f"FILE:REMOVE {complete_path}")
 
-                log.debug("Powering on machine and ensuring drawer/cover is closed.")
-                # Ensure machine state and power.
-                machine.power = True
+                    machine.power = True
+                    machine.drawer_close(lower_cover=True, check=require_drawer_check)
+                    machine.run_command(f"EXP:NEW {self.runtitle_safe} {TEMPLATE_NAME}")
 
-                machine.drawer_close(lower_cover=True, check=require_drawer_check)
-
-                log.debug("Creating experiment folder %s.", self.runtitle_safe)
-                machine.run_command(f"EXP:NEW {self.runtitle_safe} {TEMPLATE_NAME}")
-
-                log.debug("Setting up experiment.xml")
-                self.runstarttime = datetime.now()
-                self.runstate = "RUNNING"
+                    self.runstarttime = datetime.now()
+                    self.runstate = "RUNNING"
+                    self._update_files()
+                    self._populate_folder(machine)
+                    machine.define_protocol(self.protocol)
+                    machine.run_command_to_ack(
+                        f"RP -samplevolume={self.protocol.volume} -runmode={self.protocol.runmode}"
+                        f" {self.protocol.name} {self.runtitle_safe}"
+                    )
+                    started = True
+                    log.info("Run %s started on %s.", self.runtitle_safe, machine.host)
+        except Exception:
+            if started:
+                log.warning("Run started, but connection cleanup failed", exc_info=True)
+                return
+            self.runstarttime = previous_start
+            self.runstate = previous_state
+            try:
                 self._update_files()
+            except Exception:
+                log.warning("Could not rewrite local files while restoring run state", exc_info=True)
+            raise
 
-                log.debug("Populating experiment folder.")
-                self._populate_folder(machine)
-
-                log.debug("Sending protocol.")
-                machine.define_protocol(self.protocol)
-
-                log.debug("Sending run command.")
-                # Start the run
-                machine.run_command_to_ack(
-                    f"RP -samplevolume={self.protocol.volume} -runmode={self.protocol.runmode}"
-                    f" {self.protocol.name} {self.runtitle_safe}"
-                )  # TODO: user, cover
-                log.info("Run %s started on %s.", self.runtitle_safe, machine.host)
+    def _control_run(self, machine: MachineReference | None, action: Callable[[Machine], None]) -> None:
+        machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
+        with machine.ensured_connection(AccessLevel.Controller):
+            self._ensure_running(machine)
+            with _experiment_server.run_action_errors(machine, self.runtitle_safe):
+                action(machine)
 
     def pause_now(self, machine: MachineReference | None = None) -> None:
         """
@@ -734,10 +1058,7 @@ table, th, td {{
         NotRunningError
             the experiment is not currently running
         """
-        machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
-        with machine.ensured_connection(AccessLevel.Controller):
-            self._ensure_running(machine)
-            machine.pause_current_run()
+        self._control_run(machine, lambda m: m.pause_current_run())
 
     def resume(self, machine: MachineReference | None = None) -> None:
         """
@@ -750,10 +1071,7 @@ table, th, td {{
         NotRunningError
             the experiment is not currently running
         """
-        machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
-        with machine.ensured_connection(AccessLevel.Controller):
-            self._ensure_running(machine)
-            machine.resume_current_run()
+        self._control_run(machine, lambda m: m.resume_current_run())
 
     def stop(self, machine: MachineReference | None = None) -> None:
         """
@@ -766,10 +1084,7 @@ table, th, td {{
         NotRunningError
             the experiment is not currently running
         """
-        machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
-        with machine.ensured_connection(AccessLevel.Controller):
-            self._ensure_running(machine)
-            machine.stop_current_run()
+        self._control_run(machine, lambda m: m.stop_current_run())
 
     def abort(self, machine: MachineReference | None = None) -> None:
         """
@@ -782,10 +1097,7 @@ table, th, td {{
         NotRunningError
             the experiment is not currently running
         """
-        machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
-        with machine.ensured_connection(AccessLevel.Controller):
-            self._ensure_running(machine)
-            machine.abort_current_run()
+        self._control_run(machine, lambda m: m.abort_current_run())
 
     def get_status(self, machine: MachineReference | None = None) -> RunStatus:
         """
@@ -802,147 +1114,324 @@ table, th, td {{
         with machine.ensured_connection(AccessLevel.Observer):
             return self._ensure_running(machine)
 
-    @classmethod
-    def _from_running_via_sync(cls, machine: MachineReference, include_tiffs: bool = False) -> "Experiment":
-        exp = cls(_create_xml=False)
-
-        exp.root_dir.mkdir(parents=True)
-
-        machine = exp._ensure_machine(machine)
-
-        with machine.ensured_connection():
-            crt: str | None = machine.current_run_name
-
-            if not crt:
-                raise ValueError("Nothing is currently running.")
-
-            exp.name = crt
-
-            exp.sync_from_machine(machine, log_method="copy", include_tiffs=include_tiffs)
-
-            exp._update_from_files()
-
-        return exp
-
     def sync_from_machine(
         self,
         machine: MachineReference | None = None,
         log_method: Literal["copy", "eval"] = "eval",
-        include_tiffs: bool = False,
+        include_images: bool = False,
+        *,
+        include_tiffs: bool | None = None,
+        progress: ProgressCallback | None = None,
     ) -> None:
+        """Update this experiment from its run on the machine.
+
+        *LLM-written.*
+
+        Copy new and changed files from the run folder. Once the run has been
+        collected, update from its stored EDS file instead. Local files that
+        are not in the download are kept.
+
+        Over qslib-server, a later sync can resume an interrupted download
+        if the file has not changed.
+
+        Parameters
+        ----------
+        machine : Machine or str or None, optional
+            The machine or its host name. If ``None``, use the machine
+            associated with this experiment.
+        log_method : {"eval", "copy"}, optional
+            ``"eval"`` (the default) appends new log entries when possible.
+            ``"copy"`` downloads the whole log when it changes.
+        include_images : bool, optional
+            Copy acquisition images. Defaults to ``False``.
+        include_tiffs : bool or None, optional
+            Deprecated alias for ``include_images``. A non-``None`` value
+            overrides ``include_images``.
+        progress : callable or None, optional
+            Called as ``progress(path, done, total)`` while copying from the
+            run folder. The byte counts cover all files selected for copying,
+            not just the current file. Not called when reading a stored EDS file.
+
+        Raises
+        ------
+        SyncIncompleteError
+            Some files could not be copied. Successful copies are kept.
+        RunBeingCollectedError
+            The instrument is still preparing the stored EDS file. Try again
+            later.
+        FileNotFoundError
+            No run folder or stored EDS file was found.
+        ValueError
+            No machine was supplied or associated with the experiment, or
+            the stored run log does not match the local copy.
         """
-        Try to synchronize the data in the experiment to the current state of the run on a
-        machine, more efficiently than reloading everything.
-        """
+        if include_tiffs is not None:
+            warnings.warn(
+                "include_tiffs is deprecated; use include_images",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            include_images = include_tiffs
         machine = self._ensure_machine(machine)
         self._clear_cache()
 
+        # Keep one direct session only when HTTP is not handling file access.
         with machine.ensured_connection(AccessLevel.Observer):
-            # Get a list of all the files in the experiment folder
-            machine_files = machine.list_files(f"experiments:{self.runtitle_safe}/", verbose=True, recursive=True)
+            current = False
+            try:
+                if machine.current_run_name in (self.name, self.runtitle_safe):
+                    current = True
+                    self._protocol_from_machine = machine.get_running_protocol()
+            except (CommandError, ConnectionError, OSError, ServerError, ValueError) as error:
+                _experiment_server.raise_if_server_auth_error(error)
+                log.warning(
+                    "Could not refresh the live protocol; retaining stored protocol sources",
+                    exc_info=True,
+                )
 
-            # Transfer anything we don't have
-            for f in machine_files:
-                name: str = os.path.basename(f["path"])
+            moved = False
+            try:
+                machine_files = _list_run_folder(machine, self.runtitle_safe)
+            except FileNotFoundError:
+                pass
+            else:
+                moved = not self._copy_listed_files(
+                    machine,
+                    self.runtitle_safe,
+                    machine_files,
+                    log_method=log_method,
+                    include_images=include_images,
+                    progress=progress,
+                    stop_if_moved=not current,
+                )
+                if not moved:
+                    return
+            log.info(
+                "experiments:%s/ is no longer on the machine; updating from the stored EDS file",
+                self.runtitle_safe,
+            )
+            self._sync_from_storage(machine, include_images, moved=moved)
 
-                if name.lower().endswith("tiff") and not include_tiffs:
-                    continue
+    def _copy_run_folder(self, machine: Machine, run: str, *, include_images: bool) -> None:
+        """Copy ``experiments:<run>/`` and load the experiment from those files.
 
-                sdspath = self._sdspath(re.sub(".*/apldbio/sds/(.*)$", r"\1", f["path"]))
-                log.debug(f"checking {f['path']} mtime {f['mtime']} to {sdspath}")
-                if os.path.exists(sdspath) and os.path.getmtime(sdspath) >= float(f["mtime"].timestamp()):
-                    log.debug(f"{sdspath} has {os.path.getmtime(sdspath)}")
-                    continue
-                from pathlib import Path  # FIXME
+        *LLM-written.*
 
-                log.info(f"Updating {sdspath}")
+        Copy files as :meth:`sync_from_machine` does, but read the whole log.
+        Raise :class:`FileNotFoundError` if the run folder is missing.
+        """
+        listing = _list_run_folder(machine, run)
+        self._dir_base.mkdir(parents=True, exist_ok=True)
+        self._copy_listed_files(machine, run, listing, log_method="copy", include_images=include_images)
 
-                ldir = f["path"].split("/")[-2]
-                if ldir != "sds":
-                    cp = Path(self._dir_eds) / ldir
-                    if not cp.exists():
-                        cp.mkdir()
-                if log_method == "copy" or (not f["path"].endswith("messages.log")):
-                    try:
-                        with open(sdspath, "wb") as b:
-                            b.write(machine.read_file(f["path"]))
-                    except Exception as e:  # Handles race condition where file is deleted. TODO: improve handling.
-                        log.warning(f"Error copying {f['path']} to {sdspath}: {e}")
-                        continue
-                elif log_method == "eval":
-                    with open(sdspath, "ab+") as b:
-                        # Seeking to the end of the file gives us the size
-                        curpos = b.seek(0, 1)
+    def _copy_listed_files(
+        self,
+        machine: Machine,
+        run: str,
+        machine_files: Sequence[FileListInfo],
+        *,
+        log_method: Literal["copy", "eval"],
+        include_images: bool,
+        progress: ProgressCallback | None = None,
+        stop_if_moved: bool = False,
+    ) -> bool:
+        """Copy new and changed files from a listing of ``experiments:<run>/``.
 
-                        # If we're less than 20 bytes, just copy the file:
-                        if curpos < 20:
-                            b.seek(0)
-                            b.write(machine.read_file(f["path"]))
+        *LLM-written.*
+
+        With ``stop_if_moved=True``, stop when a file is missing and the
+        run folder itself is gone. Record the files already copied and
+        return ``False`` without reloading the experiment. Otherwise,
+        reload the experiment and return ``True`` if there were no copy
+        failures.
+        """
+        receipt_path = self._dir_base / _transfer.RECEIPT_NAME
+        receipt = _transfer.load_receipt(receipt_path, host=machine.host, run=run)
+        recorded = receipt["files"]
+
+        pending: list[tuple[FileListInfo, str, Path]] = []
+        for f, relative in _files_in_listing(machine_files, f"experiments:{run}/", include_images=include_images):
+            local = self._dir_base.joinpath(*relative.split("/"))
+            if _transfer.file_unchanged(recorded.get(relative), int(f["size"]), f["mtime"].timestamp(), local):
+                continue
+            pending.append((f, relative, local))
+
+        total = sum(int(f["size"]) for f, _, _ in pending)
+        copied = 0
+        append_log_path = "apldbio/sds/messages.log" if log_method == "eval" else None
+        batch: dict[str, bytes] | None = None
+        batch_failures: dict[str, Exception] = {}
+        batched: set[str] = set()
+        if pending and (machine.backend == "qslib" or (machine.backend == "scpi" and machine.connected)):
+            # Over qslib-server, images are downloaded one by one, so that an
+            # interrupted image can be continued by the next sync.
+            paths = [
+                f["path"]
+                for f, relative, _ in pending
+                if relative != append_log_path
+                and not (machine.backend == "qslib" and in_folder(relative, ACQUISITION_IMAGE_DIR))
+            ]
+            batched = set(paths)
+            try:
+                batch = machine.read_files(paths, failures=batch_failures)
+            except (CommandResponseError, OSError):
+                log.warning("Could not read the batch of files; retrying them individually", exc_info=True)
+            if batch_failures:
+                log.warning("Could not read %d files in the batch; retrying them individually", len(batch_failures))
+        failures: dict[str, Exception] = {}
+        recorded_before = dict(recorded)
+        stopped = False
+        try:
+            for f, relative, local in pending:
+                log.info("Updating %s", local)
+                remote = f["path"]
+                size = int(f["size"])
+
+                def file_progress(path: str, done: int, _total: int | None, base: int = copied) -> None:
+                    if progress is not None:
+                        progress(path, base + min(done, size), total)
+
+                deleted = False
+                try:
+                    local.parent.mkdir(parents=True, exist_ok=True)
+                    if batch is not None and remote in batched and remote not in batch_failures:
+                        if remote in batch:
+                            _transfer.write_file_atomically(local, batch.pop(remote))
                         else:
-                            # Now seek 20 bytes back, and read those 20 bytes
-                            b.seek(-20, 1)
-                            checklocal = b.read(20)
+                            deleted = True
+                    elif relative != append_log_path or not self._append_log_from_machine(machine, local):
+                        machine.download_file(remote, local, progress=file_progress)
+                except Exception as e:
+                    _experiment_server.raise_if_server_auth_error(e)
+                    if isinstance(e, FileNotFoundError) or (
+                        isinstance(e, CommandError) and _missing_filename(e) is not None
+                    ):
+                        deleted = True
+                    else:
+                        log.warning("Error copying %s to %s: %s", remote, local, e)
+                        failures[remote] = e
+                        continue
+                if deleted:
+                    if stop_if_moved and not _run_folder_exists(machine, run):
+                        stopped = True
+                        return False
+                    log.warning("%s was deleted before it could be copied", remote)
+                    continue
+                try:
+                    mtime = f["mtime"].timestamp()
+                    os.utime(local, (f["atime"].timestamp(), mtime))
+                    recorded[relative] = {"size": local.stat().st_size, "remote_mtime": mtime}
+                except OSError as e:
+                    # Without a receipt entry, a copy with the listed size and
+                    # a new mtime would be taken as current, so remove it.
+                    recorded.pop(relative, None)
+                    with contextlib.suppress(OSError):
+                        local.unlink()
+                    log.warning("Error recording %s after copying it: %s", local, e)
+                    failures[remote] = e
+                    continue
+                copied += size
+                if progress is not None:
+                    progress(remote, copied, total)
+        finally:
+            if pending and not (stopped and recorded == recorded_before):
+                _transfer.save_receipt(receipt_path, receipt)
 
-                            assert b.seek(0, 1) == curpos
+        self._update_from_files()
+        if failures:
+            raise SyncIncompleteError(run, failures)
+        return True
 
-                            rdat = machine._get_log_from_byte(self.runtitle_safe, curpos - 20)
+    def _sync_from_storage(self, machine: Machine, include_images: bool, *, moved: bool = False) -> None:
+        """Update the local experiment from the run's stored EDS file.
 
-                            if rdat[0:20] == checklocal:
-                                b.write(rdat[20:])
-                            else:
-                                log.error(
-                                    "Log comparison failure in eval method,"
-                                    f" falling back to copy. ('{checklocal.decode()}' ≠ '{rdat[0:20].decode()}')"
-                                )
-                                b.seek(0)
-                                b.write(machine.read_file(f["path"]))
-                else:
-                    raise NotImplementedError
-                os.utime(sdspath, (f["atime"].timestamp(), f["mtime"].timestamp()))
+        *LLM-written.*
 
-            # The message log is tricky. Ideally we'd use rsync or wc+tail. TODO
-            self._update_from_files()
+        Keep local files that are not in the download. If the run folder
+        moved during the sync (``moved``) or is in ``public_run_complete:``,
+        raise :class:`RunBeingCollectedError` when the archive is missing,
+        incomplete, or changes during the read.
+        """
+        try:
+            stored = Experiment.from_machine_storage(machine, self.name, include_images=include_images)
+        except (FileNotFoundError, zipfile.BadZipFile, ServerError) as error:
+            if isinstance(error, ServerError) and error.code != "file_changed":
+                raise
+            if moved or _run_folder_exists(machine, self.runtitle_safe, "public_run_complete"):
+                raise RunBeingCollectedError(
+                    self.name, {f"public_run_complete:{self.runtitle_safe}.eds": error}
+                ) from error
+            raise
+        # A run log only grows, so a local log that the stored one does not
+        # start with belongs to another run of the same name.
+        local_log = self._dir_base / "apldbio/sds/messages.log"
+        stored_log = stored._dir_base / "apldbio/sds/messages.log"
+        if local_log.exists() and stored_log.exists():
+            start = local_log.read_bytes()[:1000]
+            if not stored_log.read_bytes().startswith(start):
+                raise ValueError(
+                    f"The stored EDS file for {self.name} on {machine.host} does not match the local copy's run log; "
+                    "it may be from another run with the same name."
+                )
+        shutil.copytree(stored._dir_base, self._dir_base, dirs_exist_ok=True)
+        # The receipt describes files in experiments:, which are gone.
+        (self._dir_base / _transfer.RECEIPT_NAME).unlink(missing_ok=True)
+        self._update_from_files()
+
+    def _append_log_from_machine(self, machine: Machine, local: Path) -> bool:
+        """Append to ``messages.log``, or return ``False`` if a full copy is needed.
+
+        *LLM-written.*
+        """
+        if not local.exists():
+            return False
+        with open(local, "rb+") as b:
+            curpos = b.seek(0, os.SEEK_END)
+            if curpos < 20:
+                return False
+            b.seek(-20, os.SEEK_END)
+            checklocal = b.read(20)
+            rdat = machine._get_log_from_byte(self.runtitle_safe, curpos - 20)
+            if rdat[0:20] != checklocal:
+                log.error(
+                    "Log comparison failure in eval method,"
+                    f" falling back to copy. ('{checklocal.decode(errors='replace')}'"
+                    f" ≠ '{rdat[0:20].decode(errors='replace')}')"
+                )
+                return False
+            b.write(rdat[20:])
+        return True
 
     def change_protocol_from_now(self, new_stages: Sequence[Stage], machine: MachineReference | None = None) -> None:
-        """
-        For a running experiment, change the remaining stages to be the provided :param:`new_stages` list.
-        This is a convenience function that:
+        """End the current stage after this cycle, then run ``new_stages``.
 
-        1. Gets the currently-running stage and cycle.
-        2. Sets the repeat number of the current stage to its current cycle, thus ending it after the end of
-           the current cycle.
-        3. Changes the remainder of the stages to be those in the :param:`new_stages` list.
-
-        Because this does not impact any current or past stages, there is less of a need to ensure that the
-        stages provided are compatible with the old protocol.  The only check done is to ensure that, if
-        the provided stages have any collection commands using default filters, the old protocol has specified
-        default filters.  This function does not allow the default filters to be changed: if you want to use
-        filters other than the defaults, or defaults were not provided in the old protocol, then either specify
-        filters explicitly (recommended) for new stages you'd like to be different, or use
-        :any:`Experiment.change_protocol` directly.
+        The active protocol's default filters are retained. Use
+        :meth:`change_protocol` to change protocol-wide settings.
         """
         self._clear_cache()
         machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
         with machine.ensured_connection(AccessLevel.Controller):
             self._ensure_running(machine)
-
-            proto = machine.get_running_protocol()
-
+            proto = machine.get_running_protocol().copy()
             runstatus = machine.run_status()
-
             proto.stages[-1].repeat = runstatus.cycle
-            proto.stages += new_stages
+            proto.stages += [deepcopy(stage) for stage in new_stages]
+            self._put_running_protocol(machine, proto)
 
-            machine.define_protocol(proto)
-            self.protocol = proto
-
+    def _put_running_protocol(self, machine: Machine, protocol: Protocol) -> None:
+        if machine.backend == "qslib":
+            server = _machine_server.server_for(machine, "runs", mutation=True)
+            _experiment_server.put_protocol_via_server(self, machine, server, protocol)
+            self.protocol = protocol
             self._update_tcprotocol_xml()
+            return
+        machine.define_protocol(protocol)
+        self.protocol = protocol
 
-            # Push new tcprotocol.xml
-            with open(self._sdspath("tcprotocol.xml"), "rb") as f:
-                machine.write_file("${LogFolder}/tcprotocol.xml", f.read())
-            with open(self._sdspath("qsl-tcprotocol.xml"), "rb") as f:
-                machine.write_file("${LogFolder}/qsl-tcprotocol.xml", f.read())
+        self._update_tcprotocol_xml()
+
+        machine.write_file("${LogFolder}/tcprotocol.xml", self._sdspath("tcprotocol.xml").read_bytes())
+        machine.write_file("${LogFolder}/qsl-tcprotocol.xml", self._sdspath("qsl-tcprotocol.xml").read_bytes())
 
     def change_protocol(
         self,
@@ -950,28 +1439,10 @@ table, th, td {{
         machine: MachineReference | None = None,
         force: bool = False,
     ) -> None:
-        """
-        For a running experiment and an updated protocol, check compatibility
-        with the current run, and if possible, update the protocol in the experiment
-        file and on the machine, changing the current run.
+        """Apply a compatible protocol update to the running experiment.
 
-        Changes that should be possible:
-
-        * Changing the number of cycles of the current run to a higher or lower value (but
-          higher or equal to the current cycle number), allowing stages to be lengthened,
-          shortened, or stopped.
-        * Adding new stages after the current stage.
-        * Arbitrarily changing any stage that hasn't started.
-
-        For safest results, ensure power saving is turned off in the Android software.
-
-        Parameters
-        ----------
-        new_protocol : Protocol
-            [description]
-        machine : Machine, optional
-            [description], by default None
-
+        Unless ``force`` is true, completed and active portions of the protocol
+        must remain compatible with the current run position.
         """
         self._clear_cache()
         machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
@@ -981,45 +1452,69 @@ table, th, td {{
 
             runstatus = machine.run_status()
 
-            # Get running protocol and status.
             machine_proto = machine.get_running_protocol()
 
-            # FIXME: can't just do this, may have extra default things added
-            # if machine_proto != self.protocol:
-            #    raise ValueError("Machine and experiment protocols differ.")
-
             if not force:
-                # Check compatibility of changes.
                 machine_proto.check_compatible(new_protocol, runstatus)
 
-            new_protocol.name = machine_proto.name
-            new_protocol.volume = machine_proto.volume
-            new_protocol.runmode = machine_proto.runmode
+            candidate = new_protocol.copy()
+            candidate.name = machine_proto.name
+            candidate.volume = machine_proto.volume
+            candidate.runmode = machine_proto.runmode
 
-            # Make changes.
-            machine.define_protocol(new_protocol)
+            self._put_running_protocol(machine, candidate)
 
-            # Save changes in tcprotocol.xml
-            self.protocol = new_protocol
+    def change_plate_setup(
+        self,
+        new_plate_setup: PlateSetup | Mapping[str, str | list[str]] | None = None,
+        machine: MachineReference | None = None,
+    ) -> None:
+        """Replace all sample assignments on the machine and in this experiment.
 
-            self._update_tcprotocol_xml()
+        *LLM-written.*
 
-            # Push new tcprotocol.xml
-            machine.write_file(
-                "${LogFolder}/tcprotocol.xml",
-                self._sdspath("tcprotocol.xml").read_bytes(),
-            )
-            machine.write_file(
-                "${LogFolder}/qsl-tcprotocol.xml",
-                self._sdspath("qsl-tcprotocol.xml").read_bytes(),
-            )
+        Write ``apldbio/sds/plate_setup.xml`` in the run's ``experiments:``
+        folder. The run does not have to be active. Keep the rest of the
+        existing XML file, if any. Update the local plate setup only after
+        the write to the machine succeeds. Direct SCPI requires the destination
+        directory to exist; qslib-server can create it if file writes are enabled.
 
-    #     def change_plate_setup(self, new_plate_setup: Optional[PlateSetup], machine: MachineReference | None = None,
-    # ):
-    #         """
-    #         Change the plate setup for the experiment, including on the machine where it is running.
+        A stored EDS file is not changed. To edit a copy, load it with
+        :meth:`from_file` or :meth:`from_machine_storage`, set
+        :attr:`plate_setup`, and save it with :meth:`save_file`.
 
-    #         """
+        Parameters
+        ----------
+        new_plate_setup : PlateSetup or mapping or None, optional
+            The new plate setup, or a mapping from sample names to well
+            names (one well or a list per sample). A mapping uses the plate
+            type from the machine's existing file, or from this experiment
+            if there is no file.
+            If ``None``, write this experiment's current :attr:`plate_setup`.
+        machine : Machine or str or None, optional
+            The machine or its host name. If ``None``, use the machine
+            associated with this experiment. Requires Controller access.
+
+        Raises
+        ------
+        ValueError
+            No machine was supplied or associated with the experiment, the
+            new and existing plate types differ, or a well is not on the plate.
+        CommandError
+            A direct SCPI write fails, for example if the destination
+            directory does not exist.
+        """
+        if new_plate_setup is None:
+            new_plate_setup = self.plate_setup
+        machine = self._ensure_machine(machine, needed_level=AccessLevel.Controller)
+        xml = machine._write_plate_setup(
+            new_plate_setup,
+            self.runtitle_safe,
+            default_plate_type=self.plate_type or self.plate_setup.plate_type,
+        )
+        self._sdspath("plate_setup.xml").write_text(xml)
+        self.plate_setup = PlateSetup.from_xml_string(xml)
+        self._clear_cache()
 
     def save_file(
         self,
@@ -1034,15 +1529,20 @@ table, th, td {{
 
         Parameters
         ----------
-        path_or_stream : str or os.PathLike[str] or io.BytesIO
-            A filename, open binary IO, or directory.  If a directory, the file will
-            be saved with the name from `Experiment.runtitle_safe`.
+        path_or_stream : str or os.PathLike or io.BytesIO, optional
+            A filename, ``io.BytesIO`` stream, or directory. If a directory, the file will
+            be saved with the name from :attr:`runtitle_safe` and the ``.eds`` extension.
         overwrite : bool, optional
             If True, overwrite any existing file without warning. Defaults to False.
         update_files: bool, optional
             If True (default), update files before saving. Use False if you don't want
             qslib to touch the files, for example, if you have just loaded a run from
             the machine and don't want qslib to change anything based on its interpretation.
+
+        Raises
+        ------
+        FileExistsError
+            If the file already exists and ``overwrite`` is False.
         """
         mode: Literal["w", "x"]
         if overwrite:
@@ -1063,12 +1563,23 @@ table, th, td {{
         with zipfile.ZipFile(path, mode, compression=zipfile.ZIP_DEFLATED) as z:
             for root, _, files in os.walk(self._dir_base):
                 for file in files:
+                    if _transfer.is_transfer_file(file):
+                        continue
                     fpath = os.path.join(root, file)
                     z.write(fpath, os.path.relpath(fpath, self._dir_base))
 
     @property
     def sample_wells(self) -> _SampleWellsView:
-        """A dictionary of sample names to sample wells (convenience read/write access to the :class:`PlateSetup` ."""
+        """A mapping of sample names to sample wells (convenience read/write access to :class:`PlateSetup`).
+
+        *Partly LLM-written.*
+
+        Examples
+        --------
+        >>> exp.sample_wells["Sample 1"]
+        ['A1', 'A2']
+        >>> exp.sample_wells["Sample 2"] = ["B1", "B2"]
+        """
         return self.plate_setup.sample_wells
 
     @sample_wells.setter
@@ -1138,6 +1649,8 @@ table, th, td {{
         self._protocol_from_qslib: Protocol | None = None
         self._protocol_from_log: Protocol | None = None
         self._protocol_from_xml: Protocol | None = None
+        self._protocol_from_machine: Protocol | None = None
+        self._tcprotocol_xml: str | None = None
         self.runstarttime: datetime | None = None
         self.runendtime: datetime | None = None
         self.prerunstart: datetime | None = None
@@ -1247,29 +1760,42 @@ table, th, td {{
         self._resolve_protocol()
 
     def _resolve_protocol(self) -> None:
-        """Choose the best protocol source."""
-        if self._protocol_from_xml:
-            self.protocol = self._protocol_from_xml
-        if self._protocol_from_log:
-            self.protocol = self._protocol_from_log
-        if self._protocol_from_qslib:
-            self.protocol = self._protocol_from_qslib
-        if self._protocol_from_xml:
-            self.protocol.covertemperature = self._protocol_from_xml.covertemperature
+        """Choose the live, log, QSLib, or display protocol in that order."""
+        protocol = self._protocol_from_machine or self._protocol_from_log or self._protocol_from_qslib
+        if protocol is None and self._tcprotocol_xml is not None:
+            if self._protocol_from_xml is None:
+                try:
+                    self._protocol_from_xml = Protocol.from_xml(ET.fromstring(self._tcprotocol_xml))
+                except (ET.ParseError, ValueError):
+                    log.warning("Could not parse fallback tcprotocol.xml", exc_info=True)
+            protocol = self._protocol_from_xml
+        if protocol is not None:
+            self.protocol = protocol
 
     @classmethod
     def from_file(cls, file: str | os.PathLike[str] | IO[bytes]) -> Experiment:
         """Load an experiment from an EDS file.
 
+        *Partly LLM-written.*
+
+        Parameters
+        ----------
+        file : str or os.PathLike or :term:`file object`
+            The filename or binary file handle to read.
+
         Returns
         -------
-        file : str or os.PathLike[str] or IO[bytes]
-            The filename or file handle to read.
+        Experiment
 
         Raises
         ------
         ValueError
-            if the file does not appear to be an EDS file (lacks an experiment.xml).
+            If the file does not appear to be an EDS file.
+
+        Examples
+        --------
+        >>> from qslib import Experiment
+        >>> exp = Experiment.from_file("my-experiment.eds")
         """
         exp = cls(_create_xml=False)
 
@@ -1311,18 +1837,53 @@ table, th, td {{
         return exp
 
     @classmethod
-    def from_running(cls, machine: MachineReference) -> "Experiment":
+    def from_running(
+        cls,
+        machine: MachineReference,
+        *,
+        include_images: bool = False,
+        method: Literal["files", "zip"] = "files",
+    ) -> "Experiment":
         """Create an experiment from the one currently running on a machine.
+
+        *Partly LLM-written.*
 
         Parameters
         ----------
         machine : Machine
             the machine to connect to
+        include_images : bool, optional
+            Copy acquisition images from ``apldbio/sds/images``. Defaults to
+            ``False``. The instrument may delete images during the copy.
+        method : {"files", "zip"}, optional
+            Over SCPI, ``"files"`` (the default) copies files as
+            :meth:`sync_from_machine` does, skipping any the machine deletes
+            during the copy. ``"zip"`` uses ``ZIPREAD?``; it can fail if a
+            file disappears while the archive is being built, and sends no
+            data until the archive is ready. If the folder contains images
+            and they are excluded, ``"zip"`` names only the other files and
+            falls back to ``"files"`` if the list is too long.
+            Over qslib-server, ``method`` is ignored and the files are
+            copied as :meth:`sync_from_machine` does.
 
         Returns
         -------
         Experiment
             a copy of the running experiment
+
+        Raises
+        ------
+        ValueError
+            No experiment is currently running.
+        FileNotFoundError
+            The run folder could not be found.
+        SyncIncompleteError
+            Some files could not be copied, as in :meth:`sync_from_machine`.
+
+        Notes
+        -----
+        When available, the live protocol takes precedence over any protocol
+        read from the downloaded files.
         """
         exp = cls(_create_xml=False)
 
@@ -1334,18 +1895,36 @@ table, th, td {{
             if not crt:
                 raise ValueError("Nothing is currently running.")
 
-            z = machine.read_dir_as_zip(crt, leaf="EXP")
+            try:
+                exp._protocol_from_machine = machine.get_running_protocol()
+            except (CommandError, ConnectionError, OSError, ServerError, ValueError) as error:
+                _experiment_server.raise_if_server_auth_error(error)
+                log.warning(
+                    "Could not read the live protocol; falling back to stored run sources",
+                    exc_info=True,
+                )
 
-            _safe_extractall(z, exp._dir_base)
-
-            exp._update_from_files()
+            if machine.backend == "qslib":
+                exp._copy_run_folder(machine, crt, include_images=include_images)
+            else:
+                _download_run_folder(machine, crt, exp, method=method, include_images=include_images)
 
         return exp
 
     @classmethod
-    def from_uncollected(cls, machine: MachineReference, name: str, move: bool = False) -> Experiment:
+    def from_uncollected(
+        cls,
+        machine: MachineReference,
+        name: str,
+        move: bool = False,
+        *,
+        include_images: bool = False,
+        method: Literal["files", "zip"] = "zip",
+    ) -> Experiment:
         """Create an experiment from the uncollected (not yet compressed)
         storage.
+
+        *Partly LLM-written.*
 
         Parameters
         ----------
@@ -1355,41 +1934,73 @@ table, th, td {{
         name: str
             the name of the run to collect.
 
+        move : bool, optional
+            Only ``False`` (the default) is supported. The run folder is
+            left in place.
+        include_images : bool, optional
+            Copy acquisition images from ``apldbio/sds/images``. Defaults to
+            ``False``.
+        method : {"zip", "files"}, optional
+            Over SCPI, ``"zip"`` (the default) uses ``ZIPREAD?``. If the
+            folder contains images and they are excluded, it names only
+            the other files and falls back to ``"files"`` if the list is too
+            long. ``"files"`` copies files as :meth:`sync_from_machine` does.
+            Over qslib-server, ``method`` is ignored. Request an archive
+            without images and copy any requested images separately without
+            compression. For a long transfer, use :meth:`sync_from_machine`
+            on an existing experiment to report progress and resume HTTP
+            downloads.
+
         Returns
         -------
         Experiment
             a copy of the experiment
+
+        Raises
+        ------
+        ValueError
+            The run name is invalid, or the run folder could not be read
+            under the supplied name or its space-to-underscore form.
+        NotImplementedError
+            ``move`` was set to ``True``.
+        SyncIncompleteError
+            Some files could not be copied using ``"files"`` over SCPI.
         """
         exp = cls(_create_xml=False)
 
         machine = exp._ensure_machine(machine)
 
-        with machine.ensured_connection():
+        context = machine.ensured_connection(AccessLevel.Observer)
+        with context:
             if move:
                 raise NotImplementedError
 
-            try:
-                z = machine.read_dir_as_zip(_safe_exp_name(name), leaf="EXP")
-            except IOError:  # FIXME
+            # Try both stored names.
+            for candidate in (_safe_exp_name(name), name):
                 try:
-                    z = machine.read_dir_as_zip(name, leaf="EXP")
-                except IOError:
-                    raise ValueError(f"Could not find experiment {name} in uncollect runs on {machine}.")
-
-            _safe_extractall(z, exp._dir_base)
-
-            exp._update_from_files()
+                    _download_run_folder(machine, candidate, exp, method=method, include_images=include_images)
+                except (IOError, FileNotFoundError):
+                    continue
+                break
+            else:
+                raise ValueError(f"Could not find experiment {name} in uncollect runs on {machine}.")
 
         return exp
 
     @classmethod
-    def latest_from_machine(cls, machine: MachineReference) -> Experiment:
+    def latest_from_machine(cls, machine: MachineReference, *, include_images: bool | None = None) -> Experiment:
         """Load the currently running experiment if there is one, or the most recently modified run in the machine's storage.
+
+        *Partly LLM-written.*
 
         Parameters
         ----------
-        machine : Machine | str
+        machine : Machine or str
             the machine to connect to
+        include_images : bool or None, optional
+            Copy acquisition images. If ``None`` (the default), leave images
+            out of a running experiment (:meth:`from_running`) and include
+            them for a stored run (:meth:`from_machine_storage`).
 
         Returns
         -------
@@ -1398,17 +2009,20 @@ table, th, td {{
         """
         if isinstance(machine, str):
             machine = Machine(machine)
+        images = _images_option(include_images)
 
         try:
-            return Experiment.from_running(machine)
+            return Experiment.from_running(machine, **images)
         except ValueError:
             m = machine.list_runs_in_storage(verbose=True)
             m.sort(key=lambda k: k["mtime"])
-            return Experiment.from_machine_storage(machine, m[-1]["path"])
+            return Experiment.from_machine_storage(machine, m[-1]["path"], **images)
 
     @classmethod
-    def from_machine_storage(cls, machine: MachineReference, name: str) -> Experiment:
+    def from_machine_storage(cls, machine: MachineReference, name: str, *, include_images: bool = True) -> Experiment:
         """Create an experiment from the machine's storage.
+
+        *Partly LLM-written.*
 
         Parameters
         ----------
@@ -1418,17 +2032,35 @@ table, th, td {{
         name: str
             the name of the run to collect.
 
+        include_images : bool, optional
+            Copy acquisition images from ``apldbio/sds/images``. Defaults to
+            ``True``. With ``False``, qslib-server uses HTTP range requests
+            to read non-image entries without asking for the whole archive.
+            Direct SCPI still reads the entire EDS file into memory but
+            skips extracting the images.
+
         Returns
         -------
         Experiment
             a copy of the experiment
+
+        Raises
+        ------
+        FileNotFoundError
+            The stored EDS file could not be found.
+        zipfile.BadZipFile
+            The stored EDS file is not a readable ZIP archive.
+        ServerError
+            Over qslib-server, the EDS file changed while it was being read
+            with ``include_images=False``.
         """
         exp = cls(_create_xml=False)
 
         machine = exp._ensure_machine(machine)
 
-        with machine.ensured_connection():
-            o = None
+        context = machine.ensured_connection(AccessLevel.Observer)
+        with context:
+            z = None
             for possible_name in [
                 _safe_exp_name(name) + ".eds",
                 _safe_exp_name(name),
@@ -1436,34 +2068,50 @@ table, th, td {{
                 name,
             ]:
                 try:
-                    o = machine.read_file(possible_name, context="public_run_complete")
+                    z = (
+                        None
+                        if include_images
+                        else _experiment_server.open_stored_eds_without_images(machine, possible_name)
+                    )
+                    if z is None:
+                        z = zipfile.ZipFile(io.BytesIO(machine.read_file(possible_name, context="public_run_complete")))
                     break
                 except IOError:
                     continue
-            if o is None:
+                except CommandError as error:
+                    if _missing_filename(error) is None and not _names_a_folder(error):
+                        raise
+            if z is None:
                 raise FileNotFoundError(f"Could not find {name} on {machine.host}.")
 
-            z = zipfile.ZipFile(io.BytesIO(o))
-
-            _safe_extractall(z, exp._dir_base)
+            with z:
+                _safe_extractall(z, exp._dir_base, include_images)
 
             exp._update_from_files()
 
         return exp
 
     @classmethod
-    def from_machine(cls, machine: MachineReference, name: str) -> Experiment:
+    def from_machine(cls, machine: MachineReference, name: str, *, include_images: bool | None = None) -> Experiment:
         """Create an experiment from data on a machine, checking the running
         experiment if any, the machine's public_run_complete storage, and the
         machine's uncollected storage.
 
+        *Partly LLM-written.*
+
         Parameters
         ----------
-        machine : Machine | str
+        machine : Machine or str
             the machine to connect to, either as a Machine or a host name
 
         name: str
             the name of the run
+
+        include_images : bool or None, optional
+            Copy acquisition images. If ``None`` (the default), use the
+            default of the selected source: leave images out for
+            :meth:`from_running` and :meth:`from_uncollected`, and include
+            them for :meth:`from_machine_storage`.
 
         Returns
         -------
@@ -1474,20 +2122,21 @@ table, th, td {{
             machine = Machine(machine)
 
         safename = _safe_exp_name(name)
+        images = _images_option(include_images)
 
         with machine.ensured_connection():
             if machine.current_run_name in [safename, name]:
-                exp = cls.from_running(machine)
+                exp = cls.from_running(machine, **images)
                 return exp
 
             storage_runs = machine.list_runs_in_storage()
             if (name in storage_runs) or (safename in storage_runs):
-                exp = cls.from_machine_storage(machine, name)
+                exp = cls.from_machine_storage(machine, name, **images)
                 return exp
 
             exp_runs = machine.list_files("", verbose=False, leaf="EXP")
             if ((name + "/") in exp_runs) or ((safename + "/") in exp_runs):
-                exp = cls.from_uncollected(machine, name)
+                exp = cls.from_uncollected(machine, name, **images)
 
             else:
                 raise FileNotFoundError(f"Could not find run {name} on {machine.host}.")
@@ -1584,25 +2233,31 @@ table, th, td {{
         else:
             raise ValueError(f"Unknown block type {self._plate_type_id}")
 
-    def _update_tcprotocol_xml(self) -> None:
-        if self.protocol:
-            machine_toml = None
-            if self.machine:
-                m2d = self.machine.asdict(password=False)
-                machine_toml = toml.dumps(m2d)
+    def _protocol_xml_pair(self, protocol: Protocol) -> tuple[str, str]:
+        machine_toml = None
+        if self.machine:
+            machine_toml = toml.dumps(self.machine.asdict(password=False))
+        return protocol._to_rust_protocol().to_xml_pair(
+            protocol.covertemperature,
+            __version__,
+            machine_toml,
+        )
 
-            rust_proto = self.protocol._to_rust_protocol()
-            tc_str, qstc_str = rust_proto.to_xml_pair(self.protocol.covertemperature, __version__, machine_toml)
-            with open(self.root_dir / "tcprotocol.xml", "w") as f:
-                f.write(tc_str)
-            with open(self.root_dir / "qsl-tcprotocol.xml", "w") as f:
-                f.write(qstc_str)
+    def _update_tcprotocol_xml(self) -> None:
+        if not self.protocol:
+            return
+        tc_xml, qsl_xml = self._protocol_xml_pair(self.protocol)
+        (self.root_dir / "tcprotocol.xml").write_text(tc_xml)
+        (self.root_dir / "qsl-tcprotocol.xml").write_text(qsl_xml)
 
     def _update_from_tcprotocol_xml(self) -> None:
         from ._qslib import Protocol as RustProtocol
 
         # Parse tcprotocol.xml
         tc_xml = (self.root_dir / "tcprotocol.xml").read_text()
+        self._tcprotocol_xml = tc_xml
+        self._protocol_from_xml = None
+        self._protocol_from_qslib = None
 
         # Parse qsl-tcprotocol.xml if it exists
         if (self.root_dir / "qsl-tcprotocol.xml").is_file():
@@ -1620,15 +2275,15 @@ table, th, td {{
             mc_text = RustProtocol.parse_qsl_machine_connection(qstc_xml)
             if mc_text and not self.machine:
                 try:
-                    self.machine = Machine(**toml.loads(mc_text))
+                    settings = toml.loads(mc_text)
+                    # Older files recorded an HTTP port as the opt-in to qslib-server.
+                    if "server_port" in settings:
+                        settings.setdefault("backend", "qslib")
+                    self.machine = Machine(**settings)
                 except (ValueError, TypeError):
                     pass
 
-        try:
-            self._protocol_from_xml = Protocol.from_xml(ET.fromstring(tc_xml))
-        except Exception:
-            log.warning("Could not parse protocol from experiment XML.", exc_info=True)
-            self._protocol_from_xml = None
+        # tcprotocol.xml is parsed only if exact protocol sources are absent.
 
     def _update_platesetup_xml(self) -> None:
         path = os.path.join(self._dir_eds, "plate_setup.xml")
@@ -1695,6 +2350,19 @@ table, th, td {{
         return reconstruct_filterdata(qdc, uniformity, background, puredye)
 
     def filter_data_polars_lazy(self) -> "pl.LazyFrame":
+        """Fluorescence data as a Polars LazyFrame.
+
+        *LLM-written.*
+
+        This has the same columns as :attr:`filter_data_polars`, but the data
+        is read only when ``collect()`` is called, so that only the rows and
+        columns you select are loaded.
+
+        Examples
+        --------
+        >>> import polars as pl
+        >>> a1 = exp.filter_data_polars_lazy().filter(pl.col("well") == "A1").collect()
+        """
         if self.spec_major_version == 2:
             return self._filter_data_polars_lazy_v2()
         return self._filter_data_polars_lazy_v1()
@@ -1720,6 +2388,7 @@ table, th, td {{
                 self.plate_setup.to_polars_by_well().lazy().select("well", pl.col("name").alias("sample")),
                 on="well",
                 how="left",
+                maintain_order="left",
             )
         return d
 
@@ -1778,6 +2447,7 @@ table, th, td {{
                 self.plate_setup.to_polars_by_well().lazy().select("well", pl.col("name").alias("sample")),
                 on="well",
                 how="left",
+                maintain_order="left",
             )
         return d
 
@@ -1883,11 +2553,84 @@ table, th, td {{
     @property
     @cached_method
     def filter_data_polars(self) -> pl.DataFrame:
+        """Fluorescence data as a Polars table, with one row per reading.
+
+        *LLM-written.*
+
+        Each row is the reading for one well and one filter set at one data
+        collection. The columns include:
+
+        ``well``, ``sample``
+            The well, such as ``"A1"``, and the name of the sample assigned
+            to it, if any.
+        ``filter_set``
+            The filter set, such as ``"x1-m4"``.
+        ``stage``, ``cycle``, ``step``, ``point``
+            Where in the protocol the reading was taken, numbered from 1.
+        ``fluorescence``
+            The reading, in arbitrary units.
+        ``sample_temperature``, ``set_temperature``
+            The measured and set temperatures (°C) of the well's zone when
+            the reading was taken.
+        ``timestamp``, ``time_since_start``
+            When the reading was taken, and how long that was after
+            :attr:`activestarttime`.
+
+        Files from QuantStudio 6 Pro and 7 Pro machines currently have a
+        single ``temperature`` column in place of the two temperature
+        columns, and no time columns.
+
+        See Also
+        --------
+        filter_data : The same data as a Pandas table with columns for each well.
+        filter_data_polars_lazy : A lazy version, for selecting data before loading it.
+
+        Examples
+        --------
+        Readings for well A1 in filter set x1-m4:
+
+        >>> import polars as pl
+        >>> a1 = exp.filter_data_polars.filter(pl.col("well") == "A1", pl.col("filter_set") == "x1-m4")
+        """
         return self.filter_data_polars_lazy().collect()
 
     @property
     @cached_method
     def filter_data(self) -> pd.DataFrame:
+        """Fluorescence data as a Pandas table, with one row per data collection.
+
+        *LLM-written.*
+
+        Rows are indexed by ``(filter_set, stage, cycle, step, point)``, with
+        the last four numbered from 1. Columns have two levels. Each well,
+        such as ``"A1"``, has:
+
+        ``("A1", "fl")``
+            Fluorescence, in arbitrary units.
+        ``("A1", "rt")``, ``("A1", "st")``
+            The measured and set temperatures (°C) of the well's zone.
+
+        The time of each data collection is in ``("time", "seconds")`` and
+        ``("time", "hours")``, both measured from :attr:`activestarttime`,
+        and in ``("time", "timestamp")``, as a Unix timestamp in seconds.
+
+        Files from QuantStudio 6 Pro and 7 Pro machines currently have only
+        the ``"fl"``, ``"rt"`` and ``("time", "timestamp")`` columns.
+
+        See Also
+        --------
+        filter_data_polars : The same data as a Polars table with one row per reading.
+
+        Examples
+        --------
+        Fluorescence of well A1 in filter set x1-m4:
+
+        >>> exp.filter_data.loc["x1-m4", ("A1", "fl")]
+
+        Plot it against time for stage 2:
+
+        >>> exp.filter_data.loc[("x1-m4", 2)].plot(x=("time", "hours"), y=("A1", "fl"))
+        """
         if self.spec_major_version == 1:
             return self._filter_data_v1_pandas()
         else:
@@ -2065,7 +2808,7 @@ table, th, td {{
         """Convenience function to return data for a specific sample.
 
         Finds wells using :code:`self.plate_setup.sample_wells[sample]`, then
-        returns :code:`self.welldata.loc[:, wells]`
+        returns :code:`self.filter_data.loc[:, wells]`
 
         Parameters
         ----------
@@ -2075,7 +2818,7 @@ table, th, td {{
         Returns
         -------
         pd.Dataframe
-            Slice of welldata.  Will have multiple wells if sample is in multiple wells.
+            Slice of :attr:`filter_data`.  Will have multiple wells if sample is in multiple wells.
         """
         wells = ["time"] + [f"{x[0]}{int(x[1:])}" for x in self.plate_setup.sample_wells[sample]]
         x = self.filter_data.loc[:, wells]
@@ -2091,6 +2834,7 @@ table, th, td {{
         logpath = self._msglog_path()
         if not logpath.is_file():
             return
+        self._protocol_from_log = None
         msglog = logpath.read_bytes()
 
         ms = RunLogInfo.parse(msglog)
@@ -2142,18 +2886,16 @@ table, th, td {{
                 prot_u = m[1].decode("utf-8")
                 # Remove extraneous blank lines that can cause parsing failures
                 prot_u = re.sub(r"\n\s*\n", "\n", prot_u)
-                # We can get the prot name too, and sample volume! FIXME: not from qslib runs!
-                rp = re.search(
-                    rb"NEXT RP (?:-CoverTemperature=(?P<ct>[\d.]+) )?"
-                    rb"(?:-SampleVolume=(?P<sv>[\d.]+) )?([\w-]+) (?P<protoname>[\w-]+)",
-                    msglog,
-                    re.IGNORECASE,
-                )
+                # The NEXT RP line gives the protocol name and sample volume.  Runs started by
+                # qslib have none: their messages.log begins after the RP command.
+                rp = _parse_next_rp(msglog)
                 if rp:
-                    pname_u = rp["protoname"].decode("utf-8")
-                    prot = Protocol.from_scpi_string(f"PROT {pname_u} {prot_u}")
-                    if rp[1]:
-                        prot.volume = float(rp["sv"])
+                    pname_u, rp_opts = rp
+                    prot = Protocol.from_scpi_string(f"PROT {quote_string_if_needed(pname_u)} {prot_u}")
+                    if "samplevolume" in rp_opts:
+                        prot.volume = float(rp_opts["samplevolume"])
+                    if "covertemperature" in rp_opts:
+                        prot.covertemperature = float(rp_opts["covertemperature"])
                 else:
                     prot = Protocol.from_scpi_string(f"PROT unknown_name {prot_u}")
                 self._protocol_from_log = prot
@@ -2171,8 +2913,6 @@ table, th, td {{
                     # if newprot.name == prot.name:
                     self._protocol_from_log = newprot
 
-            else:
-                self._protocol_from_log = None
         except ValueError:
             self._protocol_from_log = None
 
@@ -2193,8 +2933,14 @@ table, th, td {{
         )
 
         if self.activestarttime:
-            events = events.with_columns((pl.col("time") - self.activestarttime).alias("seconds")).with_columns(
-                (pl.col("seconds") / 3600.0).alias("hours")
+            events = events.with_columns(
+                seconds=self._time_after_activestart_pl("time", "s"),
+                hours=self._time_after_activestart_pl("time", "h"),
+            )
+        else:
+            events = events.with_columns(
+                seconds=pl.lit(None, dtype=pl.Float64),
+                hours=pl.lit(None, dtype=pl.Float64),
             )
 
         return events
@@ -2211,6 +2957,8 @@ table, th, td {{
         A DataFrame of temperature readings, at one second resolution, during the experiment
         (and potentially slightly before and after, if included in the message log).
 
+        *Partly LLM-written.*
+
         Columns (as multi-index):
 
         ("time", ...) : float
@@ -2219,16 +2967,27 @@ table, th, td {{
             be negative, and may not be set if the run never became active.
 
         ("sample", ...) : float
-            Sample temperature for blocks 1, 2, ..., 6, and average in "avg".
+            Sample temperature for each zone (numbered from 1), and average in "avg".
 
         ("block", ...) : float
-            Block temperature for blocks 1, 2, ..., 6, and average in "avg".
+            Block temperature for each zone (numbered from 1), and average in "avg".
 
         ("other", "cover") : float
             Cover temperature
 
         ("other", "heatsink") : float
             Heatsink temperature
+
+        Raises
+        ------
+        DataNotAvailableError
+            If the experiment has no temperature data.
+
+        Examples
+        --------
+        Average sample temperature across the zones, at each time:
+
+        >>> exp.temperatures[("sample", "avg")]
 
         """
 
@@ -2281,7 +3040,7 @@ table, th, td {{
     @property
     @cached_method
     def temperatures_polars_wide(self) -> pl.DataFrame:
-        """Wide-format temperature log matching the 0.14 schema: a single row
+        """Wide-format temperature log matching the 0.14 schema, with a single row
         per timestamp with one column per (kind, zone) — ``sample_1..N``,
         ``heatsink``, ``cover``, ``block_1..N`` — and ``timestamp`` as
         ``Datetime[ms, UTC]``.
@@ -2389,6 +3148,8 @@ table, th, td {{
         """
         Plots anneal/melt curves.
 
+        *Partly LLM-written.*
+
         This uses solid lines for the anneal, dashed lines for the melt, and
         dotted lines for anything "between" the anneal and melt (for example, a temperature
         hold).
@@ -2416,14 +3177,21 @@ table, th, td {{
             plot.  Multiple filtersets will be plotted *on the same axes*.  Optional;
             if None, then all filtersets with data in the experiment will be included.
 
-        anneal_stages, melt_stages, between_stages: int | Sequence[int] | None
+        anneal_stages, melt_stages, between_stages : int or sequence of int or None
             Optional. A stage or list of stages (integers, starting from 1), corresponding to the
             anneal, melt, and stages between the anneal and melt (if any).  Any of these
             may be None, in which case the function will try to determine the correct values
-            automatically.
+            automatically.  ``between_stages`` is determined automatically only when
+            ``melt_stages`` is.
+
+        process : Processor or sequence of Processor, optional
+            One or more processors from :mod:`qslib.processors` to apply to the
+            fluorescence, in order, such as ``NormToMeanPerWell(stage=2)``. A
+            processor may refer to stages that are not plotted.
 
         normalization
-            Optional. A Normalizer instance to apply to the data.  By default, this is NormRaw, which
+            Optional. A single Processor to apply to the data; an older alternative to
+            ``process``. By default, this is NormRaw, which
             passes through raw fluorescence values.  NormToMeanPerWell also works well.
 
         ax
@@ -2451,8 +3219,17 @@ table, th, td {{
         Returns
         -------
 
-        Axes
+        matplotlib.axes.Axes
             The axes object of the plot.
+
+        Examples
+        --------
+        Plot two samples, normalized to their mean fluorescence in stage 2:
+
+        >>> from qslib.processors import NormToMeanPerWell
+        >>> ax = exp.plot_anneal_melt(
+        ...     ["sample 1", "sample 2"], filters="x1-m4", process=NormToMeanPerWell(stage=2)
+        ... )
 
         """
 
@@ -2638,6 +3415,8 @@ table, th, td {{
         """
         Plots fluorescence over time, optionally with temperatures over time.
 
+        *Partly LLM-written.*
+
         Line labels are intended to provide full information when read in combination with
         the axes title.  They will only include information that does not apply to all
         lines.  For example, if every line is from the same filter set, but different
@@ -2666,11 +3445,17 @@ table, th, td {{
             from 1), to include in the plot.  By default, all stages are plotted.
             For example, to plot stage 2, use `stages=2`; to plot stages 2 and 4, use
             `stages=[2, 4]`, to plot stages 3 through 15, use `stages=slice(3, 16)`
-            (Python ranges are exclusive on the end).  Note that is a slice, you
+            (Python ranges are exclusive on the end). Note that in a slice, you
             can use `None` instead of a number to denote the beginning/end.
 
+        process : Processor or sequence of Processor, optional
+            One or more processors from :mod:`qslib.processors` to apply to the
+            fluorescence, in order, such as ``NormToMeanPerWell(stage=2)``. A
+            processor may refer to stages that are not plotted.
+
         normalization
-            Optional. A Normalizer instance to apply to the data.  By default, this is NormRaw, which
+            Optional. A single Processor to apply to the data; an older alternative to
+            ``process``. By default, this is NormRaw, which
             passes through raw fluorescence values.  NormToMeanPerWell also works well.
 
         temperatures
@@ -2678,7 +3463,9 @@ table, th, td {{
             "axes" uses a separate axes (created if ax is not provided, otherwise ax must
             be a list of two axes).
 
-            Temperatures are from Experiment.temperature, and are thus the temperatures
+            ``False`` leaves out the temperature plot.
+
+            Temperatures are from :attr:`temperatures_polars`, and are thus the temperatures
             as recorded during the run, not the set temperatures.  Note that this has a
             *very* large number of data points, something that should be dealt with at
             some point.
@@ -2718,6 +3505,24 @@ table, th, td {{
 
         line_kw
             Optional.  A dictionary of keywords passed to fluorescence plot commands.
+
+        time_units : {"h", "m", "s"}, optional
+            Units for the time axis: hours (default), minutes or seconds.
+
+        Returns
+        -------
+        sequence of matplotlib.axes.Axes
+            The fluorescence axes, followed by the temperature axes if there is one.
+
+        Examples
+        --------
+        Plot two samples in one filter set, with time in minutes:
+
+        >>> axes = exp.plot_over_time(["sample 1", "sample 2"], filters="x1-m4", time_units="m")
+
+        Plot wells A1 and A2 for stages 2 to 4, without temperatures:
+
+        >>> axes = exp.plot_over_time(["A1", "A2"], stages=[2, 3, 4], temperatures=False)
 
         """
 
@@ -2768,6 +3573,11 @@ table, th, td {{
         reduceddata = all_wells.filter(pl.col("filter_set").is_in([f.lowerform for f in filters]))
 
         reduceddata, ylabel = polars_process(reduceddata, process, ylabel="fluorescence")
+
+        # A processor may refer to a stage outside the selection, such as a baseline stage.
+        selected = _stage_selection(pl.col("stage"), stages)
+        if selected is not None:
+            reduceddata = reduceddata.filter(selected)
 
         lines = []
         reduceddata = reduceddata.collect()
@@ -2858,7 +3668,7 @@ table, th, td {{
         self._annotate_stages(ax[0], fl_sl, fl_asl, xlims[1] - xlims[0], stages=stages, x_units=time_units)
 
         if annotate_events:
-            self._annotate_events(ax[0], stages=stages, x_units=time_units)
+            self._annotate_events(ax[0], x_units=time_units)
 
         if temperatures == "axes":
             if len(ax) < 2:
@@ -2912,24 +3722,26 @@ table, th, td {{
     ) -> "Axes":
         """Plot sample temperature readings.
 
+        *Partly LLM-written.*
+
         Parameters
         ----------
 
         sel
             A selector for the temperature DataFrame.  This is not necessarily
             easy to use; `times` is an easier alternative.
+            It is a Polars expression on the columns of :attr:`temperatures_polars`.
 
         times
             Constructs a selector to show temperatures for a time range (after activestarttime).
-            :param:`sel` should not be set.  Time is in the units of :param:`time_units`.
+            ``sel`` should not be set. Time is measured in ``time_units``.
 
         time_units
             The units of the time range, and units to plot.  "h" for hours, "m" for minutes, "s" for seconds.
 
         ax
             Optional.  An axes to put the plot on.  If not provided, the function will
-            create a new figure, by default with constrained_layout=True, though this
-            can be modified with figure_kw.
+            create a new figure, which can be modified with figure_kw.
 
         stage_lines
             Whether to include dotted vertical lines on transitions between stages.
@@ -2952,7 +3764,24 @@ table, th, td {{
         line_kw
             Optional.  A dictionary of keywords passed to plot commands.
 
-        method
+        method : {"matplotlib", "altair"}, optional
+            Plot with Matplotlib (default) or Altair. The options for axes,
+            lines and annotations apply only to Matplotlib.
+
+        Returns
+        -------
+        matplotlib.axes.Axes or altair.Chart
+
+        Raises
+        ------
+        DataNotAvailableError
+            If the experiment has no temperature data.
+
+        Examples
+        --------
+        Plot the first ten minutes of the run:
+
+        >>> ax = exp.plot_temperatures(times=(0, 10), time_units="m")
         """
 
         import matplotlib.pyplot as plt
@@ -2995,7 +3824,7 @@ table, th, td {{
             self._annotate_stages(ax, stage_lines, annotate_stage_lines, tot_time, stages=False, x_units=time_units)
 
             if annotate_events:
-                self._annotate_events(ax, stages=False, x_units=time_units)
+                self._annotate_events(ax, x_units=time_units)
 
             ax.set_ylabel("temperature (°C)")
             ax.set_xlabel(f"time ({time_units})")
@@ -3053,7 +3882,7 @@ table, th, td {{
         stage_lines: bool,
         annotate_stage_lines: bool | float,
         tot_time,
-        stages: slice | Sequence[int] | bool = slice(None),
+        stages: slice | int | Sequence[int] | bool | None = slice(None),
         x_units: Literal["h", "m", "s"] = "h",
     ):
         if stage_lines:
@@ -3069,6 +3898,9 @@ table, th, td {{
                 start_time=self._time_after_activestart_pl("start_time", x_units),
                 end_time=self._time_after_activestart_pl("end_time", x_units),
             )
+            selected = _stage_selection(pl.col("stage").cast(pl.Int64, strict=False), stages)
+            if selected is not None:
+                stagetimes = stagetimes.filter(selected)
 
             for s in stagetimes.iter_rows(named=True):
                 start = s["start_time"]
@@ -3121,9 +3953,11 @@ table, th, td {{
 
         x = self.events.filter(pl.col("type") == "Drawer")
 
+        # The drawer opens at "Opening" and is shut at "Closed", as the cover opens at
+        # "Raising" and is shut at "Lowered".
         a = (
-            x.filter(pl.col("message") == "Opening")
-            .join_asof(x.filter(pl.col("message") == "Closed"), on="time", coalesce=False)
+            x.filter(pl.col("message") == "Closed")
+            .join_asof(x.filter(pl.col("message") == "Opening"), on="time", coalesce=False)
             .select(
                 pl.col("time_right").alias("open_time"),
                 pl.col("time").alias("close_time"),
@@ -3131,8 +3965,8 @@ table, th, td {{
         )
 
         b = (
-            x.filter(pl.col("message") == "Closed")
-            .join_asof(x.filter(pl.col("message") == "Opening"), on="time", strategy="forward", coalesce=False)
+            x.filter(pl.col("message") == "Opening")
+            .join_asof(x.filter(pl.col("message") == "Closed"), on="time", strategy="forward", coalesce=False)
             .select(
                 pl.col("time").alias("open_time"),
                 pl.col("time_right").alias("close_time"),
@@ -3161,9 +3995,7 @@ table, th, td {{
             case _:
                 raise ValueError(f"Invalid units: {units}")
 
-    def _annotate_events(
-        self, ax, stages: slice | Sequence[int] | bool = slice(None), x_units: Literal["h", "m", "s"] = "h"
-    ):
+    def _annotate_events(self, ax, x_units: Literal["h", "m", "s"] = "h"):
         open_ranges = self._open_ranges().with_columns(
             open_time=self._time_after_activestart_pl("open_time", x_units),
             close_time=self._time_after_activestart_pl("close_time", x_units),
@@ -3193,6 +4025,43 @@ table, th, td {{
         duration_units: Literal["hours", "minutes", "seconds"] = "hours",
         show_legend: bool = True,
     ):
+        """Plot fluorescence over time as an interactive Altair chart.
+
+        *LLM-written.*
+
+        Parameters
+        ----------
+        samples : str or sequence of str, optional
+            A list of sample names or wells, or a regular expression matching
+            sample names. By default, all are plotted.
+        filters : str or sequence of str, optional
+            A list of filter sets, such as ``["x1-m4"]``, or a regular
+            expression matching them. By default, all are plotted.
+        stages : int, sequence of int, or slice, optional
+            The stages to plot, numbered from 1, as in :meth:`plot_over_time`.
+            By default, all are plotted.
+        process : Processor or sequence of Processor, optional
+            One or more processors from :mod:`qslib.processors` to apply to the
+            fluorescence, in order, such as ``NormToMeanPerWell(stage=2)``. A
+            processor may refer to stages that are not plotted.
+        start_time : {"experiment", "stage"}, optional
+            Measure time from the start of the experiment (default), or from
+            the start of the first stage plotted.
+        duration_units : {"hours", "minutes", "seconds"}, optional
+            Units for the time axis. The default is hours.
+        show_legend : bool, optional
+            Whether to show the legend of samples. The default is True.
+
+        Returns
+        -------
+        altair.Chart
+            A chart with lines colored by sample, and details of each reading
+            shown when the pointer is over it.
+
+        Examples
+        --------
+        >>> exp.plot_over_time_altair(["sample 1", "sample 2"], filters=["x1-m4"])
+        """
         import altair as alt
 
         alt.data_transformers.enable("vegafusion")
@@ -3227,31 +4096,19 @@ table, th, td {{
             case _:
                 raise ValueError(f"Invalid filters: {filters}")
 
-        first_stage = None
-        match stages:
-            case slice():
-                start = 1 if stages.start is None else stages.start
-                stop = self.filter_data_polars["stage"].max() + 1 if stages.stop is None else stages.stop
-                step = 1 if stages.step is None else stages.step
-                stages = slice(start, stop, step)
-                d = d.filter(pl.col("stage").is_in(range(stages.start, stages.stop, stages.step)))
-                first_stage = stages.start
-            case int():
-                d = d.filter(pl.col("stage") == stages)
-                first_stage = stages
-            case x if isinstance(x, Sequence):
-                d = d.filter(pl.col("stage").is_in(stages))
-                first_stage = min(stages)
-            case None:
-                pass
-            case _:
-                raise ValueError(f"Invalid stages: {stages}")
+        selected = _stage_selection(pl.col("stage"), stages)
+        if selected is not None:
+            d = d.filter(selected)
 
         match start_time:
             case "experiment":
                 d = d.with_columns((pl.col("timestamp") - pl.lit(self.activestarttime)).alias("time_since_mark"))
                 start_time_descr = "experiment start"
             case "stage":
+                first_stage = None
+                if selected is not None:
+                    numbered = self.stages.select(pl.col("stage").cast(pl.Int64, strict=False))
+                    first_stage = numbered.filter(selected)["stage"].min()
                 if first_stage is None:
                     first_stage = d.select(pl.col("stage").min()).collect().item()
                 if first_stage is None:
@@ -3321,6 +4178,41 @@ def _normalize_filters(
     if isinstance(filters, str) or isinstance(filters, FilterSet):
         filters = [filters]
     return [FilterSet.fromstring(filter) for filter in filters]
+
+
+def _stage_selection(stage: pl.Expr, stages: slice | int | Sequence[int] | bool | None) -> pl.Expr | None:
+    """Return a filter for stage numbers (starting at 1), or None to keep all stages.
+
+    *LLM-written.*
+    """
+    match stages:
+        case None | False | True:
+            return None
+        case slice():
+            if stages == slice(None):
+                return None
+            step = 1 if stages.step is None else stages.step
+            if step == 0:
+                raise ValueError("slice step cannot be zero")
+            if step > 0:
+                start = 1 if stages.start is None else stages.start
+                expr = stage >= start
+                if stages.stop is not None:
+                    expr = expr & (stage < stages.stop)
+                if step != 1:
+                    expr = expr & ((stage - start) % step == 0)
+                return expr
+            # Counting down from the last stage would need the number of stages.
+            if stages.start is None and step != -1:
+                raise ValueError("A stage slice with a step below -1 needs a start")
+            expr = stage > (0 if stages.stop is None else stages.stop)
+            if stages.start is not None:
+                expr = expr & (stage <= stages.start) & ((stages.start - stage) % -step == 0)
+            return expr
+        case int():
+            return stage == stages
+        case _:
+            return stage.is_in(list(stages))
 
 
 def _gen_label(

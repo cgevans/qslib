@@ -1,0 +1,49 @@
+[package]
+name = "qslib-server"
+version.workspace = true
+edition = "2021"
+description = "Optional HTTP/SSE API backed by a managed SCPI connection for QuantStudio machines"
+license = "EUPL-1.2"
+authors = ["Constantine Evans <qslib@mb.costi.net>"]
+homepage = "https://docs.costi.net/qslib/"
+repository = "https://github.com/cgevans/qslib"
+publish = false
+
+[[bin]]
+name = "qslib-server"
+path = "src/main.rs"
+
+[dependencies]
+# No optional TLS or Python dependencies in the static server.
+qslib-core = { workspace = true, features = ["serde"] }
+
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "fs", "time", "signal", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+httpdate = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "matched-path"] }
+bytes = "1"
+futures = "0.3"
+tokio-stream = { workspace = true, features = ["sync"] }
+
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+toml = "0.8"
+zip = { workspace = true, features = ["deflate"] }
+quick-xml.workspace = true
+glob = "0.3"
+
+clap = { version = "4", features = ["derive", "std", "env", "help", "usage", "error-context"], default-features = false }
+anyhow.workspace = true
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "tracing-log"] }
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }

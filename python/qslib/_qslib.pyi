@@ -56,10 +56,204 @@ class QSConnection:
     def subscribe_log(self, topics: List[str]) -> "LogReceiver": ...
     def connected(self) -> bool: ...
     def disconnect(self) -> None: ...
+    def product(self) -> Optional[str]: ...
     def authenticate(self, password: str) -> None: ...
+    def _current_run_name(self) -> str | None: ...
+    def _stop_current_run(self) -> None: ...
+    def _restart_system(self) -> None: ...
+    def _restart_machine(self, wait_timeout: float | None = None) -> None: ...
     def set_access_level(self, level: str) -> None: ...
     def get_running_protocol(self) -> "Protocol": ...
     def expect_ident(self, ident: Union[int, str]) -> "MessageResponse": ...
+
+class ServerDeploymentError(QslibException):
+    """A qslib-server deployment failed.
+
+    *LLM-written.*
+
+    The exception arguments are ``(code, message, details)``.
+    """
+
+    ...
+
+@final
+class ServerDeployment:
+    """Settings for installing and starting qslib-server over SCPI.
+
+    *LLM-written.*
+
+    Parameters
+    ----------
+    remote_path : str
+        Path to the server executable on the instrument.
+    file_root : str
+        Base directory for the server's named file contexts.
+    listen : str
+        IP address and port on which the server listens on the instrument.
+    token : str or None
+        Token for Controller access to qslib-server. With ``None``, the
+        server starts in read-only mode without HTTP authentication.
+    token_name : str
+        Name of the token in the server's authentication configuration.
+    unauthenticated_observer : bool
+        If a token is set, whether to also allow unauthenticated read-only
+        access.
+    extra_args : list of str
+        Additional arguments passed to qslib-server at startup.
+    lock_owner : str
+        Name identifying this deployer in the deployment lock.
+    start_timeout : float
+        Seconds to wait for the new server to report the expected identity.
+    scpi_password : str, optional
+        Password the server uses to authenticate with the instrument.
+
+    Raises
+    ------
+    ValueError
+        If the settings are invalid.
+    """
+
+    def __init__(
+        self,
+        *,
+        remote_path: str,
+        file_root: str,
+        listen: str,
+        token: Optional[str],
+        token_name: str,
+        unauthenticated_observer: bool,
+        extra_args: List[str],
+        lock_owner: str,
+        start_timeout: float,
+        scpi_password: Optional[str] = None,
+    ) -> None: ...
+    def deploy(self, connection: QSConnection, binary: bytes, server_host: str, server_port: int) -> bool: ...
+    @staticmethod
+    def stop(connection: QSConnection, remote_path: str) -> None: ...
+
+class ServerClientCore:
+    """Low-level HTTP client for qslib-server.
+
+    *LLM-written.*
+
+    Use :class:`qslib.server.ServerClient` in Python applications. This
+    class releases the GIL while waiting for the server and raises
+    exceptions from :mod:`qslib.server`.
+
+    Parameters
+    ----------
+    host : str
+        Server hostname or IP address.
+    port : int
+        Server port.
+    token : str, optional
+        Bearer token for server requests.
+    timeout : float, default=30.0
+        Default timeout in seconds for connections and requests. For
+        streamed downloads, it limits each wait for data, not the entire
+        transfer.
+    probe_timeout : float, optional
+        Timeout in seconds for health and capability checks. If omitted,
+        these checks use the default request timeout.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        token: Optional[str] = None,
+        timeout: float = 30.0,
+        probe_timeout: Optional[float] = None,
+    ) -> None: ...
+    def clear_caches(self) -> None: ...
+    def health(self) -> Dict[str, Any]: ...
+    def capabilities(self) -> Dict[str, Any]: ...
+    def has_link(self, rel: str) -> bool: ...
+    def allows(self, template_key: str) -> bool: ...
+    def absolute_context(self, path: str) -> Tuple[str, str]: ...
+    def instrument_status(self) -> Dict[str, Any]: ...
+    def instrument_errors(self, limit: int) -> List[Dict[str, Any]]: ...
+    def current_run(self) -> Dict[str, Any]: ...
+    def set_power(self, enabled: bool) -> None: ...
+    def set_block(self, enabled: bool, target_c: Optional[float] = None) -> None: ...
+    def set_indicator(self, color: str, mode: str) -> None: ...
+    def indicator_off(self) -> None: ...
+    def set_drawer(self, position: str, lower_cover: bool, verify: bool) -> None: ...
+    def set_cover(self, position: str, verify: bool, ensure_drawer: bool) -> None: ...
+    def list_experiments(self) -> Dict[str, Any]: ...
+    def experiment(self, name: str) -> Dict[str, Any]: ...
+    def delete_experiment(self, name: str) -> None: ...
+    def list_runs(self, location: str) -> List[str]: ...
+    def run(self, name: str) -> Dict[str, Any]: ...
+    def preflight_run(self, experiment: str, overwrite: str) -> None: ...
+    def stage_package(self, name: str, package: bytes, timeout: Optional[float] = None) -> str: ...
+    def delete_staged_package(self, name: str, etag: str) -> None: ...
+    def start_run(
+        self,
+        experiment: str,
+        package_etag: str,
+        overwrite: str,
+        require_exclusive: bool,
+        require_drawer_check: bool,
+        idempotency_key: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]: ...
+    def run_action(self, name: str, action: str, idempotency_key: Optional[str] = None) -> Dict[str, Any]: ...
+    def restart_instrument(self, idempotency_key: Optional[str] = None, force: bool = False) -> Dict[str, Any]: ...
+    def running_protocol(self) -> Dict[str, Any]: ...
+    def replace_protocol(
+        self, name: str, scpi: str, tcprotocol_xml: str, qsl_tcprotocol_xml: str
+    ) -> Dict[str, Any]: ...
+    def operation(self, operation_id: str) -> Dict[str, Any]: ...
+    def wait_operation(self, operation_id: str, poll_paths: List[str], timeout: float) -> Dict[str, Any]: ...
+    def raw_scpi(self, command: str, access: Optional[str] = None, timeout_ms: Optional[int] = None) -> str: ...
+    def list_context_dir(self, context: str, path: str, pattern: str, recursive: bool) -> List[Dict[str, Any]]: ...
+    def get_file(self, context: str, path: str, range_start: Optional[int] = None) -> bytes: ...
+    def read_files(self, context: str, paths: List[str]) -> Dict[str, bytes]: ...
+    def save_file(self, context: str, path: str, dest: Any, range_start: Optional[int] = None) -> None: ...
+    def copy_file(self, context: str, path: str, dest: Any, range_start: Optional[int] = None) -> int: ...
+    def download_file(
+        self,
+        context: str,
+        path: str,
+        dest: Any,
+        timeout: Optional[float] = None,
+        progress: Optional[Any] = None,
+    ) -> Dict[str, Any]: ...
+    def file_head(self, context: str, path: str, timeout: Optional[float] = None) -> Tuple[int, Optional[str]]: ...
+    def file_range(
+        self,
+        context: str,
+        path: str,
+        start: int,
+        count: int,
+        etag: Optional[str],
+        timeout: Optional[float] = None,
+    ) -> bytes: ...
+    def put_file(self, context: str, path: str, data: bytes, etag: Optional[str] = None) -> None: ...
+    def save_archive(self, context: str, path: str, exclude: List[str], dest: Any) -> None: ...
+    def package(self, name: str) -> Tuple[bytes, Optional[str]]: ...
+    def eds(self, name: str) -> bytes: ...
+    def events(self, last_event_id: Optional[str] = None) -> "ServerEvents": ...
+
+class ServerEvents:
+    """Iterate over server-sent events from qslib-server.
+
+    *LLM-written.*
+
+    Each event is a dictionary with ``event`` and ``data`` keys and an
+    ``id`` key if the server supplied one. After a connection drops, the
+    iterator reconnects using the last event ID it received.
+
+    Notes
+    -----
+    Use the iterator from one thread at a time. If another thread calls
+    ``next()`` while a call is waiting for an event, it can open a second
+    stream from the same event ID.
+    """
+
+    def __iter__(self) -> "ServerEvents": ...
+    def __next__(self) -> Dict[str, Any]: ...
 
 class MessageResponse:
     """Response handler for QuantStudio machine commands."""
@@ -68,6 +262,7 @@ class MessageResponse:
     def get_response_bytes(self) -> bytes: ...
     def get_ack(self) -> None: ...
     def get_response_with_timeout(self, timeout: int) -> str: ...
+    def get_response_bytes_with_timeout(self, timeout: float) -> bytes: ...
 
 class LogReceiver:
     """Receiver for subscribed log messages."""
@@ -167,11 +362,70 @@ class RunStatus:
     cycle: int
     num_cycles: int
     step: int
+    #: Collection point within the step, or -1 with no run in progress. The
+    #: machine does not clear its own Point when a run ends, so it reports the
+    #: last point of the previous run; that is discarded here.
     point: int
     state: str
 
+    def __init__(
+        self,
+        name: str,
+        stage: int,
+        stage_name: str,
+        num_stages: int,
+        cycle: int,
+        num_cycles: int,
+        step: int,
+        point: int,
+        state: str,
+    ) -> None: ...
     @staticmethod
     def from_bytes(data: bytes) -> "RunStatus": ...
+    @staticmethod
+    def from_bytes_no_counts(data: bytes) -> "RunStatus": ...
+    def _with_counts(self, num_stages: int, num_cycles: int) -> "RunStatus": ...
+    @staticmethod
+    def command() -> bytes: ...
+    @staticmethod
+    def command_no_counts() -> bytes: ...
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+
+class ErrorLogEntry:
+    """One error or warning from the instrument's error log.
+
+    *LLM-written.*
+
+    The default log contains entries recorded since InstrumentServer
+    started. The instrument can report the ``Error`` state even if there
+    is no ``Fatal`` entry in the log.
+    """
+
+    #: Unix time of the entry.
+    timestamp: Optional[float]
+    severity: Optional[str]
+    subsystem: Optional[str]
+    id: Optional[str]
+    text: Optional[str]
+    data: Optional[str]
+    #: The complete log line.
+    line: str
+    #: Whether the severity is Fatal.
+    fatal: bool
+
+    def __init__(
+        self,
+        line: str,
+        timestamp: Optional[float] = None,
+        severity: Optional[str] = None,
+        subsystem: Optional[str] = None,
+        id: Optional[str] = None,
+        text: Optional[str] = None,
+        data: Optional[str] = None,
+    ) -> None: ...
+    @staticmethod
+    def from_response_bytes(data: bytes) -> List["ErrorLogEntry"]: ...
     @staticmethod
     def command() -> bytes: ...
     def __repr__(self) -> str: ...
@@ -190,10 +444,26 @@ class MachineStatus:
     target_controlled: Dict[str, bool]
     led_temperature: float
 
+    def __init__(
+        self,
+        drawer: str,
+        cover: str,
+        lamp_status: str,
+        sample_temperatures: List[float],
+        block_temperatures: List[float],
+        cover_temperature: float,
+        target_temperatures: Dict[str, float],
+        target_controlled: Dict[str, bool],
+        led_temperature: float,
+    ) -> None: ...
     @staticmethod
     def from_bytes(data: bytes) -> "MachineStatus": ...
     @staticmethod
+    def from_bytes_noeval(data: bytes) -> "MachineStatus": ...
+    @staticmethod
     def command() -> bytes: ...
+    @staticmethod
+    def command_noeval() -> bytes: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
     def get_drawer(self) -> str: ...
@@ -294,6 +564,7 @@ class RustStep:
         quant: bool = True,
         tiff: bool = False,
         repeat: int = 1,
+        ramp_rate: float = 100.0,
     ) -> None: ...
     @property
     def time(self) -> int: ...
@@ -323,6 +594,8 @@ class RustStep:
     def tiff(self) -> bool: ...
     @property
     def repeat(self) -> int: ...
+    @property
+    def ramp_rate(self) -> float: ...
     @property
     def default_filters(self) -> List[str]: ...
     def to_scpi_string(self, step_index: int, default_filters: List[str]) -> str: ...
@@ -876,3 +1149,5 @@ def parse_arglist(input: str) -> OkResponse: ...
 def parse_value(input: str) -> Any: ...
 def parse_value_bytes(input: bytes) -> Any: ...
 def py_quote_string_if_needed(s: str) -> str: ...
+def runnable_protocol_name_problem(name: str) -> Optional[str]: ...
+def stage_label_problem(label: str) -> Optional[str]: ...

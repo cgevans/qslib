@@ -11,7 +11,7 @@ python-source = "python"
 module-name = "qslib._qslib"
 bindings = "pyo3"
 features = ["python"]
-exclude = ["tiff-collection.eds"]
+exclude = ["tests/data/tiff-collection.eds"]
 
 [project]
 name = "qslib"
@@ -56,16 +56,11 @@ dependencies = [
     "matplotlib",
     "markdown",
     "dacite",
-    "polars ~= 1.21",
+    "polars >= 1.21, < 3",
     "pyarrow"
 ]
 
 [project.optional-dependencies]
-monitor = [
-    "aiohttp~=3.9.0b0; python_version >= '3.12'",
-    "matrix-nio",
-    "influxdb_client",
-    "lxml"]
 altair = [
     "vegafusion",
     "altair",
@@ -81,35 +76,34 @@ tracker = "https://github.com/cgevans/qslib/issues"
 download = "https://pypi.org/project/qslib/#files"
 
 [project.scripts]
-qs-monitor = "qslib.monitor_cli:run"
 qslib = "qslib.cli:cli"
 
 [dependency-groups]
 dev = [
     "pytest>=8.4.2",
     "pytest-cov>=6.2.1",
+    "pytest-timeout>=2.4.0",
     "setuptools",
     "pytest-asyncio",
     "hypothesis",
-    "qslib[monitor]",
     "altair>=6.0.0",
     "maturin>=1.12.6",
     "mypy>=1.19.1",
+    "ruff==0.15.1",
 ]
 docs = [
     "myst_parser",
-    "influxdb_client",
-    "lxml",
     "sphinx-click",
-    "sphinx-autodoc-typehints",
     "sphinx >= 2.4",
-    "qslib[monitor]"
 ]
 
 [tool.pytest.ini_options]
 addopts = "--verbose"
-norecursedirs = ["dist", "build", ".tox"]
 testpaths = ["tests"]
+# A wedged machine command should fail the test it is in, rather than stopping
+# the run until something outside kills it.  test_real_experiment runs a
+# protocol, and sets its own longer limit.
+timeout = 300
 
 
 [tool.mypy]
@@ -131,23 +125,3 @@ select = ["E4", "E7", "E9", "F", "T20"]
 "tests/*" = ["T20"]
 "examples/*" = ["T20"]
 "docs/*" = ["T20"]
-
-[tool.hatch.envs.hatch-test]
-skip-install = false
-dependencies = [
-    "pytest>=8.4.2",
-    "pytest-cov>=6.2.1",
-    "setuptools",
-    "pytest-asyncio",
-    "hypothesis",
-]
-pre-install-commands=["maturin develop --uv"]
-
-[[tool.hatch.envs.hatch-test.matrix]]
-python = ["3.12", "3.13"]
-
-
-#[tool.hatch.envs.default.scripts]
-#test = "pytest {args:tests}"
-#test-cov = "pytest --cov qslib --cov-report term-missing {args:tests}"
-#test-cov-html = "pytest --cov qslib --cov-report html {args:tests}"

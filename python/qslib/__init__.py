@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-from . import protocol
+from . import protocol, timing
 from ._qslib import CommandError
 from .experiment import Experiment
 from .machine import Machine, MachineStatus, RunStatus
@@ -26,6 +26,7 @@ from .scpi_commands import (
     StatusLedSet,
     StatusLedState,
 )
+from .timing import OpticsTiming, ProtocolTimeline, TimingProfile
 
 __all__ = (
     "AccessLevel",
@@ -37,9 +38,11 @@ __all__ = (
     "NormRaw",
     "NormToMaxPerWell",
     "NormToMeanPerWell",
+    "OpticsTiming",
     "PlateSetup",
     "Processor",
     "Protocol",
+    "ProtocolTimeline",
     "RunStatus",
     "Sample",
     "SmoothEMWMean",
@@ -51,7 +54,9 @@ __all__ = (
     "StatusLedState",
     "Step",
     "SubtractByMeanPerWell",
+    "TimingProfile",
     "pandas_process",
     "polars_process",
     "protocol",
+    "timing",
 )

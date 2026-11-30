@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2021 - 2023 Constantine Evans <qslib@mb.costi.net>
+# SPDX-FileCopyrightText: 2021-2026 Constantine Evans <qslib@mb.costi.net>
 #
 # SPDX-License-Identifier: EUPL-1.2
 # Makefile for Sphinx documentation
@@ -6,15 +6,14 @@
 
 # You can set these variables from the command line, and also
 # from the environment for the first two.
-SPHINXOPTS    ?=
+SPHINXOPTS    ?= -W --keep-going
 SPHINXBUILD   ?= sphinx-build
 SOURCEDIR     = .
 BUILDDIR      = _build
-AUTODOCDIR    = api
 
 # User-friendly check for sphinx-build
 ifeq ($(shell which $(SPHINXBUILD) >/dev/null 2>&1; echo $?), 1)
-$(error "The '$(SPHINXBUILD)' command was not found. Make sure you have Sphinx installed, then set the SPHINXBUILD environment variable to point to the full path of the '$(SPHINXBUILD)' executable. Alternatively you can add the directory with the executable to your PATH. If you don't have Sphinx installed, grab it from http://sphinx-doc.org/")
+$(error "The '$(SPHINXBUILD)' command was not found. Install the documentation requirements or set SPHINXBUILD.")
 endif
 
 .PHONY: help clean Makefile
@@ -24,7 +23,7 @@ help:
 	@$(SPHINXBUILD) -M help "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
 
 clean:
-	rm -rf $(BUILDDIR)/* $(AUTODOCDIR)
+	rm -rf $(BUILDDIR)/*
 
 # Catch-all target: route all unknown targets to Sphinx using the new
 # "make mode" option.  $(O) is meant as a shortcut for $(SPHINXOPTS).

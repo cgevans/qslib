@@ -1,9 +1,33 @@
 [workspace]
-members = [".", "qs-monitor"]
+members = [".", "qs-monitor", "qslib-core", "qslib-server"]
 resolver = "2"
 
 [workspace.package]
-version = "0.15.3"
+version = "0.16.0-alpha.1"
+
+# Keep this version equal to workspace.package.version.
+[workspace.dependencies]
+qslib-core = { path = "qslib-core", version = "0.16.0-alpha.1", default-features = false }
+
+anyhow = "1.0.95"
+quick-xml = "0.38"
+serde = "1"
+thiserror = "2.0.11"
+tokio = "1.42.0"
+tokio-stream = "0.1.17"
+zip = { version = "9.5", default-features = false }
+
+# Small static qslib-server release builds.
+[profile.min-size]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+# Avoid slow SHA-256 fixtures in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [package]
 name = "qslib"
@@ -14,76 +38,65 @@ license = "EUPL-1.2"
 authors = ["Constantine Evans <qslib@mb.costi.net>"]
 homepage = "https://docs.costi.net/qslib/"
 repository = "https://github.com/cgevans/qslib"
-exclude = ["tiff-collection.eds"]
+# Files published with the qslib crate.
+include = [
+    "/src/*.rs",
+    "/src/analysis_protocol.xml.zz",
+    "/tests/*.rs",
+    "/tests/*.eds",
+    "/tests/*.eds.license",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/AUTHORS.md",
+    "/CITATION.cff",
+    "/LICENSE.txt",
+    "/LICENSES/EUPL-1.2.txt",
+]
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [lib]
 name = "qslib"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dashmap = "6.1"
-enum_dispatch = "0.3.13"
+qslib-core = { workspace = true, features = ["serde", "tls"] }
+# The instrument server exposes plain HTTP.
+httpdate = "1"
+hyper = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 futures = "0.3.31"
-indexmap = "2.7"
 log = "0.4.25"
 pyo3 = { version = "0.26", optional = true, features = ["extension-module", "anyhow", "multiple-pymethods"] }
-quick-xml = { version = "0.38", features = ["overlapped-lists", "serialize"] }
+quick-xml = { workspace = true, features = ["overlapped-lists", "serialize"] }
 regex = "1.11.1"
-rustls = { version = "0.23.20", features = ["ring"], default-features = false }
-rustls-pki-types = "1.10.1"
-serde = { version = "1", features = ["derive"] }
-thiserror = "2.0.9"
-tokio = { version = "1.42.0", features = ["net", "sync", "rt", "rt-multi-thread", "io-util", "macros"] }
-tokio-rustls = { version = "0.26.1", features = ["ring", "logging", "tls12"], default-features = false }
-tokio-stream = { version = "0.1.17", features = ["sync"] }
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "rt", "rt-multi-thread", "io-util", "macros", "time"] }
+tokio-stream = { workspace = true, features = ["sync"] }
 uuid = { version = "1.12.1", features = ["v4"] }
-winnow = "0.7"
-zip = "2"
-memchr = { version = "2.7", optional = true }
+winnow = { version = "0.7", features = ["simd"] }
+zip = { workspace = true, default-features = true }
 lazy_static = "1.5.0"
-data-encoding = "2.7.0"
-anyhow = "1.0.95"
+anyhow.workspace = true
 bstr = "1.11.3"
+bytes = "1"
 tracing = "0.1.41"
 polars = { version = "^0.52", features = ["lazy", "diagonal_concat", "timezones"] }
 pyo3-polars = { version = "^0.25", optional = true }
 numpy = { version = "0.26", optional = true }
 tiff = "0.11"
-once_cell = "1.21.3"
-hmac = "0.12"
-md-5 = "0.10"
 hex = "0.4"
-digest = { version = "0.10.7", default-features = false }
-rustls-pemfile = "2.2.0"
-webpki = { package = "rustls-webpki", version = "0.103" }
-shell-words = "1"
 tempfile = "3"
 serde_json = "1"
 flate2 = "1"
+data-encoding = "2.7.0"
+md-5 = "0.10"
+sha2 = "0.10"
 
 [features]
 default = ["abi3"]
-debug = ["winnow/debug"]
-python = ["pyo3", "pyo3-polars", "numpy"]
+debug = ["winnow/debug", "qslib-core/debug"]
+python = ["pyo3", "pyo3-polars", "numpy", "qslib-core/python"]
 abi3 = ["pyo3/abi3-py310"]
-simd = ["dep:memchr", "winnow/simd"]
-
-[dev-dependencies]
-env_logger = "0.11.6"
-rcgen = "0.13.2"
-rustls-pemfile = "2.2.0"
-criterion = { version = "0.5", features = ["html_reports"] }
-base64 = "0.21"
-# default = ["python"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)'] }
-
-[[bench]]
-name = "msg_recv"
-harness = false
-
-[[bench]]
-name = "message_parsing"
-harness = false

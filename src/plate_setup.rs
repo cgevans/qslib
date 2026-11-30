@@ -103,6 +103,24 @@ pub struct FeatureItem {
     pub other: HashMap<String, MapOrString>,
 }
 
+/// A sample in a plate setup, which may be assigned to one or more wells.
+///
+/// *LLM-written.*
+///
+/// Parameters
+/// ----------
+/// name : str
+///     Sample name.
+/// uuid : str, optional
+///     Sample UUID.  A new one is generated if not given.
+/// color : tuple of int, optional
+///     RGBA color, as four integers.
+/// properties : dict, optional
+///     Custom properties.
+/// description : str, optional
+///     Sample description.
+/// wells : str or list of str, optional
+///     Wells the sample is in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyclass(module = "qslib._qslib"))]
 pub struct Sample {
@@ -838,6 +856,8 @@ impl PlateSetup {
     }
 
     /// Print the plate setup's full debug representation, for interactive use.
+    ///
+    /// *LLM-written.*
     fn print_debug(&self) {
         println!("{:?}", self);
     }

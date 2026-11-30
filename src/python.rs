@@ -1,13 +1,19 @@
-use crate::com::{ConnectionError, QSConnectionError, SendCommandError};
-use crate::com::{ConnectionType, QSConnection, ResponseReceiver, TlsConfig};
-use crate::commands::ReceiveOkResponseError;
+use crate::com::{
+    CommandError as CoreCommandError, ConnectionType, QSConnection, ResponseReceiver,
+    RestartMachineError, TlsConfig,
+};
+use crate::com_ext::QSConnectionExt;
+use crate::commands::{AccessLevel, ReceiveOkResponseError};
 use crate::parser::Command;
-use crate::parser::ParseError;
-use crate::parser::{LogMessage, MessageIdent, MessageResponse};
+use crate::parser::{ErrorResponse, LogMessage, MessageIdent, MessageResponse, OkResponse};
 use crate::protocol::{Protocol, Stage, StageStep, Step};
+use crate::server_client::ServerClient;
+use crate::server_deployment::{
+    sha256_hex, stop_recorded_server, DeployOutcome, DeploymentError, ServerDeployment,
+};
 use pyo3::exceptions::{PyException, PyStopIteration, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::PyErr;
+use pyo3::types::PyDict;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -16,23 +22,38 @@ use tokio::time::Duration;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{StreamExt, StreamMap};
 
-pyo3::create_exception!("qslib._qslib", QslibException, PyException);
-pyo3::create_exception!("qslib._qslib", CommandResponseError, QslibException);
-pyo3::create_exception!("qslib._qslib", CommandError, CommandResponseError);
+pyo3::create_exception!(qslib._qslib, QslibException, PyException);
 pyo3::create_exception!(
-    "qslib._qslib",
+    qslib._qslib,
+    CommandResponseError,
+    QslibException,
+    "Error in a command response from the instrument."
+);
+pyo3::create_exception!(
+    qslib._qslib,
+    CommandError,
+    CommandResponseError,
+    "The instrument returned an error in response to a command."
+);
+pyo3::create_exception!(
+    qslib._qslib,
     UnexpectedMessageResponse,
     CommandResponseError
 );
 pyo3::create_exception!(
-    "qslib._qslib",
+    qslib._qslib,
     DisconnectedBeforeResponse,
-    CommandResponseError
+    CommandResponseError,
+    "The connection was lost before a response was received."
 );
 
 const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-fn block_on_with_signals<F>(py: Python<'_>, rt: &Runtime, future: F) -> PyResult<F::Output>
+pub(crate) fn block_on_with_signals<F>(
+    py: Python<'_>,
+    rt: &Runtime,
+    future: F,
+) -> PyResult<F::Output>
 where
     F: Future + Send,
     F::Output: Send,
@@ -54,6 +75,30 @@ where
     }
 }
 
+/// Parse newline- or whitespace-separated SCPI commands, reporting `what`
+/// and the unparsed text on failure.
+fn parse_scpi_commands(s: &str, what: &str) -> PyResult<Vec<Command>> {
+    let mut input = s.as_bytes();
+    let mut cmds = Vec::new();
+    loop {
+        while let [b'\n' | b'\r' | b' ' | b'\t', rest @ ..] = input {
+            input = rest;
+        }
+        if input.is_empty() {
+            return Ok(cmds);
+        }
+        let remaining_preview = String::from_utf8_lossy(&input[..input.len().min(200)]).to_string();
+        match Command::parse(&mut input) {
+            Ok(cmd) => cmds.push(cmd),
+            Err(e) => {
+                return Err(PyValueError::new_err(format!(
+                    "Failed to parse {what} at: {remaining_preview:?}\nError: {e}"
+                )))
+            }
+        }
+    }
+}
+
 #[pyclass(module = "qslib._qslib")]
 #[pyo3(name = "RustStep")]
 pub struct PyStep {
@@ -66,7 +111,7 @@ impl PyStep {
     #[pyo3(signature = (time, temperature, collect=None, temp_increment=0.0, temp_incrementcycle=2,
         temp_incrementpoint=None, time_increment=0, time_incrementcycle=2,
         time_incrementpoint=None, filters=vec![], pcr=false, quant=true,
-        tiff=false, repeat=1))]
+        tiff=false, repeat=1, ramp_rate=100.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         time: i64,
@@ -83,6 +128,7 @@ impl PyStep {
         quant: bool,
         tiff: bool,
         repeat: i64,
+        ramp_rate: f64,
     ) -> Self {
         PyStep {
             step: Step {
@@ -100,6 +146,7 @@ impl PyStep {
                 quant,
                 tiff,
                 repeat,
+                ramp_rate,
                 default_filters: vec![],
             },
         }
@@ -162,6 +209,10 @@ impl PyStep {
         self.step.repeat
     }
     #[getter]
+    fn ramp_rate(&self) -> f64 {
+        self.step.ramp_rate
+    }
+    #[getter]
     fn default_filters(&self) -> Vec<String> {
         self.step.default_filters.clone()
     }
@@ -205,33 +256,7 @@ impl PyStage {
             .collect();
         // Insert custom steps at specified positions
         for (pos, scpi) in custom_step_scpi {
-            let mut input = scpi.as_bytes();
-            let mut cmds = Vec::new();
-            while !input.is_empty() {
-                // Skip blank lines / whitespace between commands
-                while !input.is_empty()
-                    && (input[0] == b'\n'
-                        || input[0] == b'\r'
-                        || input[0] == b' '
-                        || input[0] == b'\t')
-                {
-                    input = &input[1..];
-                }
-                if input.is_empty() {
-                    break;
-                }
-                let remaining_preview: String =
-                    String::from_utf8_lossy(&input[..input.len().min(200)]).to_string();
-                match Command::parse(&mut input) {
-                    Ok(cmd) => cmds.push(cmd),
-                    Err(e) => {
-                        return Err(PyValueError::new_err(format!(
-                            "Failed to parse custom step SCPI at: {:?}\nError: {}",
-                            remaining_preview, e
-                        )))
-                    }
-                }
-            }
+            let cmds = parse_scpi_commands(&scpi, "custom step SCPI")?;
             if pos <= rust_steps.len() {
                 rust_steps.insert(pos, StageStep::Custom(cmds));
             } else {
@@ -288,7 +313,7 @@ impl PyStage {
 
     /// Returns all steps as a list of ("standard", PyStep) or ("custom", scpi_body_string) tuples,
     /// preserving their original order (including interleaved custom steps).
-    fn all_steps(&self, py: Python<'_>) -> Vec<(String, PyObject)> {
+    fn all_steps(&self, py: Python<'_>) -> Vec<(String, Py<PyAny>)> {
         self.stage
             .steps
             .iter()
@@ -304,11 +329,7 @@ impl PyStage {
                 StageStep::Custom(cmds) => {
                     let body = cmds
                         .iter()
-                        .map(|c| {
-                            let mut buf = Vec::new();
-                            c.write_bytes(&mut buf).unwrap();
-                            String::from_utf8(buf).unwrap()
-                        })
+                        .map(|c| String::from(c.clone()))
                         .collect::<Vec<_>>()
                         .join("\n");
                     (
@@ -418,11 +439,7 @@ impl PyProtocol {
         self.protocol
             .prerun
             .iter()
-            .map(|c| {
-                let mut buf = Vec::new();
-                c.write_bytes(&mut buf).unwrap();
-                String::from_utf8(buf).unwrap()
-            })
+            .map(|c| String::from(c.clone()))
             .collect()
     }
 
@@ -431,11 +448,7 @@ impl PyProtocol {
         self.protocol
             .postrun
             .iter()
-            .map(|c| {
-                let mut buf = Vec::new();
-                c.write_bytes(&mut buf).unwrap();
-                String::from_utf8(buf).unwrap()
-            })
+            .map(|c| String::from(c.clone()))
             .collect()
     }
 
@@ -487,6 +500,7 @@ impl PyProtocol {
     }
 
     /// Create a Protocol from components.
+    #[allow(clippy::too_many_arguments)]
     #[staticmethod]
     #[pyo3(signature = (name, stages, volume=50.0, runmode="standard".to_string(),
         filters=vec![], covertemperature=105.0, prerun=vec![], postrun=vec![]))]
@@ -505,27 +519,7 @@ impl PyProtocol {
         let parse_commands = |strings: Vec<String>| -> PyResult<Vec<Command>> {
             let mut cmds = Vec::new();
             for s in strings {
-                let mut input = s.as_bytes();
-                while !input.is_empty() {
-                    // Skip blank lines / whitespace between commands
-                    while !input.is_empty() && matches!(input[0], b'\n' | b'\r' | b' ' | b'\t') {
-                        input = &input[1..];
-                    }
-                    if input.is_empty() {
-                        break;
-                    }
-                    let remaining_preview: String =
-                        String::from_utf8_lossy(&input[..input.len().min(200)]).to_string();
-                    match Command::parse(&mut input) {
-                        Ok(cmd) => cmds.push(cmd),
-                        Err(e) => {
-                            return Err(PyValueError::new_err(format!(
-                                "Failed to parse SCPI command at: {:?}\nError: {}",
-                                remaining_preview, e
-                            )))
-                        }
-                    }
-                }
+                cmds.extend(parse_scpi_commands(&s, "SCPI command")?);
             }
             Ok(cmds)
         };
@@ -545,6 +539,7 @@ impl PyProtocol {
     }
 }
 
+/// A direct SCPI connection to InstrumentServer.
 #[pyclass(module = "qslib._qslib")]
 #[pyo3(name = "QSConnection")]
 pub struct PyQSConnection {
@@ -552,11 +547,58 @@ pub struct PyQSConnection {
     rt: Arc<Runtime>,
 }
 
+fn response_bytes(
+    res: Result<Result<OkResponse, ErrorResponse>, ReceiveOkResponseError>,
+) -> PyResult<Vec<u8>> {
+    match res {
+        Ok(Ok(message)) => Ok(message.to_bytes()),
+        Ok(Err(error)) => Err(CommandError::new_err(error)),
+        Err(e) => Err(receive_error(e)),
+    }
+}
+
+fn receive_error(error: ReceiveOkResponseError) -> PyErr {
+    match error {
+        ReceiveOkResponseError::Timeout => {
+            PyTimeoutError::new_err("Timed out waiting for response")
+        }
+        ReceiveOkResponseError::ConnectionClosed => {
+            DisconnectedBeforeResponse::new_err("Disconnected before response")
+        }
+        ReceiveOkResponseError::UnexpectedMessage(message) => UnexpectedMessageResponse::new_err(
+            format!("Received log message as response to command: {:?}", message),
+        ),
+        e @ ReceiveOkResponseError::ResponseParsingError(_) => {
+            CommandResponseError::new_err(e.to_string())
+        }
+    }
+}
+
+fn command_error(error: CoreCommandError<ErrorResponse>) -> PyErr {
+    match error {
+        CoreCommandError::CommandError(error) => CommandError::new_err(error),
+        CoreCommandError::ParseResponseError(error) => receive_error(error),
+        CoreCommandError::SendCommandError(error) => error.into(),
+        error @ CoreCommandError::InternalError(_) => {
+            CommandResponseError::new_err(error.to_string())
+        }
+    }
+}
+
 #[pyclass(module = "qslib._qslib")]
 #[pyo3(name = "MessageResponse")]
 pub struct PyMessageResponse {
     rx: ResponseReceiver,
     rt: Arc<Runtime>,
+}
+
+impl PyMessageResponse {
+    fn new(rx: ResponseReceiver, rt: &Arc<Runtime>) -> Self {
+        Self {
+            rx,
+            rt: Arc::clone(rt),
+        }
+    }
 }
 
 #[pymethods]
@@ -571,25 +613,46 @@ impl PyMessageResponse {
     pub fn get_response_bytes(&mut self, py: Python<'_>) -> PyResult<Vec<u8>> {
         let rt = Arc::clone(&self.rt);
         let res = block_on_with_signals(py, &rt, self.rx.get_response())?;
-        match res {
-            Ok(Ok(message)) => Ok(message.to_bytes()),
-            Ok(Err(error)) => Err(CommandError::new_err(error)),
-            Err(ReceiveOkResponseError::Timeout) => {
-                Err(PyTimeoutError::new_err("Timed out waiting for response"))
-            }
-            Err(ReceiveOkResponseError::ConnectionClosed) => Err(
-                DisconnectedBeforeResponse::new_err("Disconnected before response"),
-            ),
-            Err(ReceiveOkResponseError::UnexpectedMessage(message)) => {
-                Err(UnexpectedMessageResponse::new_err(format!(
-                    "Received log message as response to command: {:?}",
-                    message
-                )))
-            }
-            Err(e @ ReceiveOkResponseError::ResponseParsingError(_)) => {
-                Err(CommandResponseError::new_err(e.to_string()))
-            }
-        }
+        response_bytes(res)
+    }
+
+    /// Wait for the final command response, ignoring ``NEXT`` messages.
+    ///
+    /// *LLM-written.*
+    ///
+    /// Parameters
+    /// ----------
+    /// timeout : float
+    ///     Maximum wait in seconds, including time spent waiting after any
+    ///     ``NEXT`` messages.
+    ///
+    /// Returns
+    /// -------
+    /// bytes
+    ///     The payload of the instrument's ``OK`` or warning response.
+    ///
+    /// Raises
+    /// ------
+    /// TimeoutError
+    ///     If the final response does not arrive in time.
+    /// ValueError
+    ///     If the timeout is negative, non-finite, or too large.
+    /// CommandError
+    ///     If the instrument returns an error.
+    /// DisconnectedBeforeResponse
+    ///     If the connection closes before the final response.
+    /// UnexpectedMessageResponse
+    ///     If a log message arrives in place of a command response.
+    pub fn get_response_bytes_with_timeout(
+        &mut self,
+        py: Python<'_>,
+        timeout: f64,
+    ) -> PyResult<Vec<u8>> {
+        let timeout = Duration::try_from_secs_f64(timeout)
+            .map_err(|e| PyValueError::new_err(format!("invalid timeout: {e}")))?;
+        let rt = Arc::clone(&self.rt);
+        let res = block_on_with_signals(py, &rt, self.rx.get_response_with_timeout(timeout))?;
+        response_bytes(res)
     }
 
     pub fn get_response(&mut self, py: Python<'_>) -> PyResult<String> {
@@ -705,25 +768,11 @@ enum CommandInput {
 
 #[pymethods]
 impl PyQSConnection {
-    /// Create a new QSConnection to communicate with a QuantStudio machine
+    /// Open an Auto, SSL, or TCP SCPI connection.
     ///
-    /// Args:
-    ///     host: Hostname or IP address to connect to
-    ///     port: Port number (default: 7443)
-    ///     connection_type: Connection type - "Auto", "SSL", or "TCP" (default: "Auto")
-    ///     timeout: Connection timeout in seconds (default: 10)
-    ///     client_cert_path: Path to PEM file containing client certificate (optional)
-    ///     client_key_path: Path to PEM file containing client private key, if separate from cert (optional)
-    ///     server_ca_path: Path to PEM file containing CA certificate(s) for server verification (optional)
-    ///     tls_server_name: Expected server name for TLS hostname verification (optional).
-    ///         If server_ca_path is set but tls_server_name is None, chain verification is
-    ///         performed but hostname is not checked (useful for tunneled connections).
-    ///
-    /// Returns:
-    ///     A new QSConnection instance
-    ///
-    /// Raises:
-    ///     ValueError: If connection_type is invalid or connection fails
+    /// SSL connections accept optional PEM certificate, key, CA, and
+    /// expected-server-name paths.
+    #[allow(clippy::too_many_arguments)]
     #[new]
     #[pyo3(signature = (host, port = 7443, connection_type = "Auto", timeout = 10, client_cert_path = None, client_key_path = None, server_ca_path = None, tls_server_name = None))]
     fn new(
@@ -737,6 +786,7 @@ impl PyQSConnection {
         tls_server_name: Option<String>,
     ) -> PyResult<Self> {
         let rt = Runtime::new()?;
+
         let connection_type = match connection_type {
             "SSL" => ConnectionType::SSL,
             "TCP" => ConnectionType::TCP,
@@ -788,18 +838,12 @@ impl PyQSConnection {
             CommandInput::Bytes(b) => Command::try_from(b)?,
         };
         let rx = self.rt.block_on(self.conn.send_command(command))?;
-        Ok(PyMessageResponse {
-            rx,
-            rt: self.rt.clone(),
-        })
+        Ok(PyMessageResponse::new(rx, &self.rt))
     }
 
     fn expect_ident(&mut self, ident: MessageIdent) -> PyResult<PyMessageResponse> {
         let rx = self.rt.block_on(self.conn.expect_ident(ident))?;
-        Ok(PyMessageResponse {
-            rx,
-            rt: self.rt.clone(),
-        })
+        Ok(PyMessageResponse::new(rx, &self.rt))
     }
 
     /// Send a raw bytes command
@@ -815,23 +859,8 @@ impl PyQSConnection {
     #[pyo3(signature = (bytes)) ]
     fn run_command_bytes(&mut self, bytes: &[u8]) -> PyResult<PyMessageResponse> {
         let rx = self.rt.block_on(self.conn.send_command_bytes(bytes))?;
-        Ok(PyMessageResponse {
-            rx,
-            rt: self.rt.clone(),
-        })
+        Ok(PyMessageResponse::new(rx, &self.rt))
     }
-
-    // fn run_command_bytes_with_timeout(&mut self, bytes: &[u8], timeout: u64) -> PyResult<PyMessageResponse> {
-    //     let rx = self.rt.block_on(async move {
-    //         select! {
-    //             rx = self.conn.send_command_bytes(bytes) => rx,
-    //             _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
-    //                 return Err(PyValueError::new_err("Timeout"))
-    //             }
-    //         }
-    //     })?;
-    //     Ok(PyMessageResponse { rx, rt: self.rt.clone() })
-    // }
 
     /// Subscribe to log messages for specified topics
     ///
@@ -846,7 +875,10 @@ impl PyQSConnection {
     #[pyo3(signature = (topics) )]
     fn subscribe_log(&mut self, topics: Vec<String>) -> PyResult<PyLogReceiver> {
         let topics_refs: Vec<&str> = topics.iter().map(|s| s.as_str()).collect();
-        let rx = self.rt.block_on(self.conn.subscribe_log(&topics_refs));
+        let rx = self
+            .rt
+            .block_on(self.conn.subscribe_log(&topics_refs))
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         Ok(PyLogReceiver {
             rx,
             rt: self.rt.clone(),
@@ -866,83 +898,82 @@ impl PyQSConnection {
         self.rt.block_on(self.conn.disconnect());
     }
 
+    fn product(&self) -> Option<String> {
+        self.conn
+            .ready_message
+            .args
+            .get("product")
+            .map(ToString::to_string)
+    }
+
     /// Authenticate with a password
+    ///
+    /// *Partly LLM-written.*
     ///
     /// Args:
     ///     password: Password string
     ///
     /// Raises:
-    ///     CommandError: If authentication fails
+    ///     CommandError: If the instrument rejects the password, with the
+    ///         instrument's error response (error "AuthError")
+    ///     TimeoutError: If the instrument does not reply in time
+    ///     DisconnectedBeforeResponse: If the connection closes first
     fn authenticate(&mut self, py: Python<'_>, password: &str) -> PyResult<()> {
-        use crate::parser::Value;
-        use bstr::ByteSlice;
+        block_on_with_signals(py, &self.rt, self.conn.authenticate(password))?
+            .map_err(command_error)
+    }
 
-        // Get challenge
-        let rx = self
-            .rt
-            .block_on(self.conn.send_command_bytes(b"CHAL?".as_bstr()))?;
-        let mut challenge_response = PyMessageResponse {
-            rx,
-            rt: self.rt.clone(),
-        };
-        let challenge = challenge_response.get_response(py)?;
+    fn _current_run_name(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        block_on_with_signals(py, &self.rt, self.conn.get_current_run_name())?
+            .map_err(command_error)
+    }
 
-        // Generate auth response using Python's hmac module
-        let hmac_module = PyModule::import(py, "hmac")?;
-        let digest_func = hmac_module.getattr("digest")?;
-        let password_bytes = password.as_bytes();
-        let challenge_bytes = challenge.as_bytes();
-        let auth_response_bytes: Vec<u8> = digest_func
-            .call1((password_bytes, challenge_bytes, "md5"))?
-            .extract()?;
-        let auth_response = hex::encode(auth_response_bytes);
+    fn _stop_current_run(&self, py: Python<'_>) -> PyResult<()> {
+        block_on_with_signals(py, &self.rt, self.conn.stop_current_run())?
+            .map_err(command_error)?
+            .map_err(CommandError::new_err)
+    }
 
-        // Send authentication
-        let mut auth_cmd = Command::new("AUTH");
-        auth_cmd.args.push(Value::String(auth_response));
-        let rx = self.rt.block_on(self.conn.send_command(auth_cmd))?;
-        let mut auth_response_recv = PyMessageResponse {
-            rx,
-            rt: self.rt.clone(),
-        };
-        auth_response_recv.get_response(py)?;
+    fn _restart_system(&self, py: Python<'_>) -> PyResult<()> {
+        block_on_with_signals(py, &self.rt, self.conn.restart_system(None))?.map_err(command_error)
+    }
 
-        Ok(())
+    #[pyo3(signature = (wait_timeout = None))]
+    fn _restart_machine(&self, py: Python<'_>, wait_timeout: Option<f64>) -> PyResult<()> {
+        let wait_timeout = wait_timeout
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|error| PyValueError::new_err(format!("invalid timeout: {error}")))?;
+        block_on_with_signals(py, &self.rt, self.conn.restart_machine(wait_timeout))?.map_err(
+            |error| match error {
+                RestartMachineError::Command(error) => command_error(error),
+                RestartMachineError::ReadinessTimeout => PyTimeoutError::new_err(error.to_string()),
+            },
+        )
     }
 
     /// Set access level
     ///
+    /// *Partly LLM-written.*
+    ///
     /// Args:
-    ///     level: Access level string ("Guest", "Observer", "Controller", "Administrator", "Full")
+    ///     level: Access level string ("Guest", "Observer", "Controller", "Administrator", "Full"),
+    ///         in any case
     ///
     /// Raises:
     ///     CommandError: If setting access level fails
     fn set_access_level(&mut self, level: &str) -> PyResult<()> {
-        use crate::commands::AccessLevel;
-        let access_level = match level {
-            "Guest" => AccessLevel::Guest,
-            "Observer" => AccessLevel::Observer,
-            "Controller" => AccessLevel::Controller,
-            "Administrator" => AccessLevel::Administrator,
-            "Full" => AccessLevel::Full,
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Invalid access level: {}",
-                    level
-                )))
-            }
-        };
-        let result = self.rt.block_on(self.conn.set_access_level(access_level));
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) => Err(CommandError::new_err(e.to_string())),
-        }
+        let access_level = AccessLevel::try_from(level.to_string())
+            .map_err(|()| PyValueError::new_err(format!("Invalid access level: {}", level)))?;
+        self.rt
+            .block_on(self.conn.set_access_level(access_level))
+            .map_err(|e| CommandError::new_err(e.to_string()))
     }
 
     /// Get the currently running protocol (parsed by Rust)
     ///
     /// Returns:
-    ///     PyProtocol: Parsed protocol object
+    ///     The parsed protocol.
     ///
     /// Raises:
     ///     CommandError: If no protocol is running or if an error occurs
@@ -955,26 +986,202 @@ impl PyQSConnection {
     }
 }
 
-impl From<ConnectionError> for PyErr {
-    fn from(e: ConnectionError) -> Self {
-        PyValueError::new_err(e.to_string())
+// Core error conversions live in qslib-core to satisfy the orphan rule.
+
+pyo3::create_exception!(qslib._qslib, ServerDeploymentError, QslibException);
+
+/// Settings for installing and starting qslib-server over SCPI.
+///
+/// *LLM-written.*
+///
+/// Parameters
+/// ----------
+/// remote_path : str
+///     Path to the server executable on the instrument.
+/// file_root : str
+///     Base directory for the server's named file contexts.
+/// listen : str
+///     IP address and port on which the server listens on the instrument.
+/// token : str or None
+///     Token for Controller access to qslib-server. With ``None``, the
+///     server starts in read-only mode without HTTP authentication.
+/// token_name : str
+///     Name of the token in the server's authentication configuration.
+/// unauthenticated_observer : bool
+///     If a token is set, whether to also allow unauthenticated read-only
+///     access.
+/// extra_args : list of str
+///     Additional arguments passed to qslib-server at startup.
+/// lock_owner : str
+///     Name identifying this deployer in the deployment lock.
+/// start_timeout : float
+///     Seconds to wait for the new server to report the expected identity.
+/// scpi_password : str, optional
+///     Password the server uses to authenticate with the instrument.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If the settings are invalid.
+#[pyclass(module = "qslib._qslib", name = "ServerDeployment", frozen)]
+pub struct PyServerDeployment {
+    deployment: ServerDeployment,
+}
+
+#[pymethods]
+impl PyServerDeployment {
+    #[new]
+    #[pyo3(signature = (*, remote_path, file_root, listen, token, token_name, unauthenticated_observer, extra_args, lock_owner, start_timeout, scpi_password = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        remote_path: String,
+        file_root: String,
+        listen: &str,
+        token: Option<String>,
+        token_name: String,
+        unauthenticated_observer: bool,
+        extra_args: Vec<String>,
+        lock_owner: String,
+        start_timeout: f64,
+        scpi_password: Option<String>,
+    ) -> PyResult<Self> {
+        let listen = listen.parse().map_err(|error| {
+            PyValueError::new_err(format!("listen must be an IP address and port: {error}"))
+        })?;
+        let start_timeout = Duration::try_from_secs_f64(start_timeout)
+            .map_err(|error| PyValueError::new_err(format!("invalid timeout: {error}")))?;
+        let deployment = ServerDeployment {
+            remote_path,
+            file_root,
+            listen,
+            token,
+            token_name,
+            unauthenticated_observer,
+            scpi_password,
+            extra_args,
+            lock_owner,
+            reclaim_stale_lock: false,
+            start_timeout,
+        };
+        deployment
+            .validate()
+            .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
+        Ok(Self { deployment })
+    }
+
+    /// Install qslib-server and wait for it to start.
+    ///
+    /// *LLM-written.*
+    ///
+    /// Parameters
+    /// ----------
+    /// connection : QSConnection
+    ///     SCPI connection to the instrument, with Controller access.
+    /// binary : bytes
+    ///     Contents of the qslib-server executable.
+    /// server_host : str
+    ///     Hostname or IP address used to check whether the server is ready.
+    /// server_port : int
+    ///     Port used to check whether the server is ready.
+    ///
+    /// Returns
+    /// -------
+    /// bool
+    ///     ``True`` if the new server was installed and started. ``False``
+    ///     if a server was already ready when checked under the deployment
+    ///     lock and the installation was left unchanged.
+    ///
+    /// Raises
+    /// ------
+    /// ServerDeploymentError
+    ///     If deployment fails. The exception arguments are
+    ///     ``(code, message, details)``.
+    ///
+    /// Notes
+    /// -----
+    /// A Python interrupt does not cancel an in-progress deployment.
+    fn deploy(
+        &self,
+        py: Python<'_>,
+        connection: &PyQSConnection,
+        binary: Vec<u8>,
+        server_host: &str,
+        server_port: u16,
+    ) -> PyResult<bool> {
+        let client = ServerClient::new(server_host, server_port, self.deployment.token.clone());
+        let sha256 = sha256_hex(&binary);
+        let conn = &connection.conn;
+        let deployment = &self.deployment;
+        let result = py.detach(|| {
+            connection
+                .rt
+                .block_on(deployment.install_and_launch(conn, &client, &binary, &sha256, None))
+        });
+        match result {
+            Ok(DeployOutcome::Deployed) => Ok(true),
+            Ok(DeployOutcome::AlreadyRunning) => Ok(false),
+            Err(error) => Err(deployment_error(py, error)),
+        }
+    }
+
+    /// Stop the qslib-server process recorded in ``<remote_path>.pid``.
+    ///
+    /// *LLM-written.*
+    ///
+    /// Parameters
+    /// ----------
+    /// connection : QSConnection
+    ///     SCPI connection to the instrument, with Controller access.
+    /// remote_path : str
+    ///     Path to the server executable on the instrument.
+    ///
+    /// Raises
+    /// ------
+    /// ServerDeploymentError
+    ///     If the server cannot be stopped safely. The error code is
+    ///     ``"stop_failed"``.
+    ///
+    /// Notes
+    /// -----
+    /// The process is signalled only if it matches the PID and start time
+    /// recorded in the file and was started from ``remote_path``. If the
+    /// recorded process has already exited, the call succeeds.
+    #[staticmethod]
+    fn stop(py: Python<'_>, connection: &PyQSConnection, remote_path: &str) -> PyResult<()> {
+        let conn = &connection.conn;
+        let result = py.detach(|| {
+            connection
+                .rt
+                .block_on(stop_recorded_server(conn, remote_path))
+        });
+        result.map_err(|error| {
+            ServerDeploymentError::new_err((
+                "stop_failed",
+                format!("{error:#}"),
+                PyDict::new(py).unbind(),
+            ))
+        })
     }
 }
 
-impl From<ParseError> for PyErr {
-    fn from(e: ParseError) -> Self {
-        PyValueError::new_err(e.to_string())
-    }
-}
-
-impl From<QSConnectionError> for PyErr {
-    fn from(e: QSConnectionError) -> Self {
-        PyValueError::new_err(e.to_string())
-    }
-}
-
-impl From<SendCommandError> for PyErr {
-    fn from(e: SendCommandError) -> Self {
-        PyValueError::new_err(e.to_string())
-    }
+fn deployment_error(py: Python<'_>, error: DeploymentError) -> PyErr {
+    let details = PyDict::new(py);
+    let (code, message) = match &error {
+        DeploymentError::Locked { lock, owner } => {
+            let _ = details.set_item("lock", lock);
+            let _ = details.set_item("owner", owner);
+            ("deployment_locked", error.to_string())
+        }
+        DeploymentError::RollbackIncomplete { lock, .. } => {
+            let _ = details.set_item("lock", lock);
+            ("deployment_rollback_failed", error.to_string())
+        }
+        DeploymentError::LockRelease { lock, deployed, .. } => {
+            let _ = details.set_item("lock", lock);
+            let _ = details.set_item("deployed", deployed);
+            ("deployment_cleanup_failed", error.to_string())
+        }
+        DeploymentError::Other(source) => ("deployment_failed", format!("{source:#}")),
+    };
+    ServerDeploymentError::new_err((code, message, details.unbind()))
 }

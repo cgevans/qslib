@@ -552,7 +552,7 @@ impl QuantDataCollection {
         let mut files = Vec::new();
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
-            let name = entry.name().to_string();
+            let name = entry.name()?.to_string();
             if name.starts_with(&quant_prefix) && name.ends_with(".quant") {
                 let mut data = Vec::new();
                 std::io::Read::read_to_end(&mut entry, &mut data)?;
@@ -873,7 +873,12 @@ impl QuantDataCollection {
         // Read quant XML files for metadata
         let mut image_meta: HashMap<String, TiffImageMeta> = HashMap::new();
         let xml_names: Vec<String> = (0..archive.len())
-            .filter_map(|i| archive.by_index(i).ok().map(|e| e.name().to_string()))
+            .filter_map(|i| {
+                archive
+                    .by_index(i)
+                    .ok()
+                    .and_then(|e| e.name().ok().map(|n| n.to_string()))
+            })
             .filter(|n| n.starts_with(&quant_prefix) && n.ends_with(".xml"))
             .collect();
 
@@ -888,7 +893,12 @@ impl QuantDataCollection {
 
         // Read and process TIFF files
         let tiff_names: Vec<String> = (0..archive.len())
-            .filter_map(|i| archive.by_index(i).ok().map(|e| e.name().to_string()))
+            .filter_map(|i| {
+                archive
+                    .by_index(i)
+                    .ok()
+                    .and_then(|e| e.name().ok().map(|n| n.to_string()))
+            })
             .filter(|n| n.starts_with(&image_prefix) && n.ends_with(".tiff"))
             .collect();
 
@@ -1146,7 +1156,9 @@ fn read_zip_bytes(
 fn detect_cal_prefix_generic(archive: &mut ::zip::ZipArchive<std::fs::File>) -> String {
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name().to_string();
+            let Ok(name) = entry.name() else {
+                continue;
+            };
             if name.contains("calibrations/") {
                 if name.starts_with("apldbio/sds/calibrations/") {
                     return "apldbio/sds/calibrations/".to_string();
@@ -1164,7 +1176,9 @@ fn detect_cal_prefix_generic(archive: &mut ::zip::ZipArchive<std::fs::File>) -> 
 fn detect_image_prefix(archive: &mut ::zip::ZipArchive<std::fs::File>) -> String {
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name().to_string();
+            let Ok(name) = entry.name() else {
+                continue;
+            };
             if name.ends_with(".tiff") {
                 if name.starts_with("apldbio/sds/images/") {
                     return "apldbio/sds/images/".to_string();
@@ -1183,7 +1197,9 @@ fn detect_quant_prefix(archive: &mut ::zip::ZipArchive<std::fs::File>) -> String
     // Try v1 path first
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name().to_string();
+            let Ok(name) = entry.name() else {
+                continue;
+            };
             if name.starts_with("apldbio/sds/quant/") && name.ends_with(".quant") {
                 return "apldbio/sds/quant/".to_string();
             }

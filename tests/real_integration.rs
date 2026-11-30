@@ -335,7 +335,7 @@ async fn test_real_log_subscription() {
         .unwrap();
 
     // Subscribe to all messages
-    let mut stream = connection.subscribe_log(&["Temperature"]).await;
+    let mut stream = connection.subscribe_log(&["Temperature"]).await.unwrap();
 
     // Wait for at least one message (with timeout)
     let timeout = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
@@ -398,6 +398,11 @@ async fn test_real_file_list() {
     // This might succeed or fail depending on the machine state
     // We just want to make sure the command runs without panicking
     println!("File list result: {:?}", result);
+    if let Ok(files) = result {
+        assert!(files
+            .iter()
+            .all(|file| !file.is_empty() && file.trim() == file));
+    }
 }
 
 /// Test multiple concurrent commands
@@ -669,7 +674,7 @@ async fn test_real_subscribe_temperature() {
         .await
         .unwrap();
 
-    let mut stream = connection.subscribe_log(&["Temperature"]).await;
+    let mut stream = connection.subscribe_log(&["Temperature"]).await.unwrap();
 
     let timeout = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
 
@@ -695,7 +700,10 @@ async fn test_real_subscribe_multiple() {
         .await
         .unwrap();
 
-    let mut stream = connection.subscribe_log(&["Temperature", "Status"]).await;
+    let mut stream = connection
+        .subscribe_log(&["Temperature", "Status"])
+        .await
+        .unwrap();
 
     let timeout = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
 
@@ -807,4 +815,338 @@ async fn test_real_temperature_control_status() {
         !status.fans.is_empty(),
         "Temperature control status should have fans"
     );
+}
+
+/// A qslib-server already deployed on the machine, given by
+/// `QSLIB_TEST_SERVER_PORT` and `QSLIB_TEST_SERVER_TOKEN`.
+fn deployed_server_client() -> Option<qslib::server_client::ServerClient> {
+    let port = std::env::var("QSLIB_TEST_SERVER_PORT").ok()?.parse().ok()?;
+    let token = std::env::var("QSLIB_TEST_SERVER_TOKEN").ok()?;
+    Some(qslib::server_client::ServerClient::new(
+        &test_host(),
+        port,
+        Some(token),
+    ))
+}
+
+/// The HTTP client can ask the server to close the drawer before lowering
+/// the cover, and a rejected request is reported as not having started. The
+/// simulator does not report a drawer position, so nothing is verified here.
+#[tokio::test]
+#[ignore]
+async fn test_real_server_set_cover_ensures_drawer() {
+    use qslib::server_client::ServerError;
+    let Some(client) = deployed_server_client() else {
+        eprintln!("skipping: no deployed qslib-server configured");
+        return;
+    };
+
+    client.set_cover("down", false, true).await.unwrap();
+
+    let error = client.set_cover("up", false, false).await.unwrap_err();
+    assert!(
+        matches!(error, ServerError::Http { status: 400, .. }),
+        "{error:?}"
+    );
+}
+
+/// Absolute paths are normalised before being mapped to a file context.
+#[tokio::test]
+#[ignore]
+async fn test_real_server_lists_unnormalised_paths() {
+    let Some(client) = deployed_server_client() else {
+        eprintln!("skipping: no deployed qslib-server configured");
+        return;
+    };
+    let list = |path: &'static str| {
+        let client = client.clone();
+        async move {
+            let (context, relative) = client.absolute_context(path).unwrap();
+            client
+                .list_context_dir::<qslib::server_api::ListEntryDto>(
+                    &context, &relative, "*", false,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let plain = list("/data/vendor/IS/experiments").await;
+    let unnormalised = list("//data/vendor/IS/./runs/../experiments/").await;
+    let names = |entries: &[qslib::server_api::ListEntryDto]| {
+        let mut names: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&plain), names(&unnormalised));
+}
+
+/// Install qslib-server as qs-monitor does, replace the running server twice
+/// through the replacement path qs-monitor uses for updates, and check that a
+/// running server that cannot be reached is not replaced.
+///
+/// Needs QSLIB_TEST_SERVER_BINARY (a qslib-server that runs on the machine)
+/// and QSLIB_TEST_SERVER_PORT; QSLIB_TEST_SERVER_TOKEN is optional. A ready
+/// server already on the port, for example one deployed by Python's
+/// `Machine.ensure_server`, is replaced. The server is left running.
+#[tokio::test]
+#[ignore]
+async fn test_real_server_deployment_replaces_a_running_server() {
+    use qslib::server_client::ServerClient;
+    use qslib::server_deployment::{
+        exec_checked, probe_health, sha256_hex, DeployOutcome, ServerDeployment,
+    };
+
+    let (Some(binary), Some(port)) = (
+        std::env::var_os("QSLIB_TEST_SERVER_BINARY"),
+        std::env::var("QSLIB_TEST_SERVER_PORT")
+            .ok()
+            .and_then(|port| port.parse::<u16>().ok()),
+    ) else {
+        eprintln!("skipping: QSLIB_TEST_SERVER_BINARY and QSLIB_TEST_SERVER_PORT are not set");
+        return;
+    };
+    let Ok(binary) = std::fs::read(&binary) else {
+        eprintln!("skipping: QSLIB_TEST_SERVER_BINARY has not been built");
+        return;
+    };
+    let token = std::env::var("QSLIB_TEST_SERVER_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    // Trailing bytes leave the executable runnable but change its digest.
+    let mut other_binary = binary.clone();
+    other_binary.extend_from_slice(b"\nqslib deployment test\n");
+
+    let connection = QSConnection::connect(&test_host(), tcp_port(), ConnectionType::TCP)
+        .await
+        .expect("Failed to connect");
+    connection
+        .authenticate_and_set_access_level(&test_password(), AccessLevel::Controller)
+        .await
+        .expect("Failed to elevate to Controller");
+    let client = ServerClient::new(&test_host(), port, token.clone());
+    let deployment = ServerDeployment {
+        remote_path: "/data/qslib-server".into(),
+        file_root: "/data/vendor/IS".into(),
+        listen: format!("0.0.0.0:{port}").parse().unwrap(),
+        token,
+        token_name: "qs-monitor".into(),
+        unauthenticated_observer: false,
+        scpi_password: Some(test_password()),
+        extra_args: vec!["--scpi-target".into(), "127.0.0.1:7000".into()],
+        lock_owner: "qs-monitor integration-test".into(),
+        reclaim_stale_lock: true,
+        start_timeout: Duration::from_secs(20),
+    };
+
+    // A lock left by an earlier deployment under the same owner, with its
+    // files, is reclaimed by the first deployment below and its files removed,
+    // except the auth file backup, which may hold tokens it did not write.
+    let stale = [
+        "/data/qslib-server.qslib-upload-0deadbeef.gz",
+        "/data/qslib-server.qslib-backup-0deadbeef",
+        "/data/qslib-server.auth.toml.qslib-upload-0deadbeef",
+        "/data/vendor/IS/.qslib-monitor-lockowner-0deadbeef",
+    ];
+    let kept = "/data/qslib-server.auth.toml.qslib-backup-0deadbeef";
+    let mut plant = "mkdir -p /data/qslib-server.qslib-deploy.lock && \
+         echo 'qs-monitor integration-test active 0deadbeef' > \
+         /data/qslib-server.qslib-deploy.lock/owner"
+        .to_string();
+    for path in stale {
+        plant.push_str(&format!(" && echo stale > {path}"));
+    }
+    plant.push_str(&format!(" && echo stale > {kept}"));
+    exec_checked(&connection, &plant).await.unwrap();
+
+    if probe_health(&client).await.unwrap().is_none() {
+        let outcome = deployment
+            .install_and_launch(&connection, &client, &binary, &sha256_hex(&binary), None)
+            .await
+            .expect("initial deployment failed");
+        assert_eq!(outcome, DeployOutcome::Deployed);
+    }
+
+    for next in [&other_binary, &binary] {
+        let prior = probe_health(&client)
+            .await
+            .unwrap()
+            .expect("no server is running before replacement");
+        assert!(prior.ready, "the running server is not ready");
+        let sha256 = sha256_hex(next);
+        assert_ne!(prior.executable_sha256, sha256);
+        let outcome = deployment
+            .install_and_launch(&connection, &client, next, &sha256, Some(&prior))
+            .await
+            .expect("replacement failed");
+        assert_eq!(outcome, DeployOutcome::Deployed);
+        let health = probe_health(&client).await.unwrap().unwrap();
+        assert_eq!(health.executable_sha256, sha256);
+    }
+
+    let mut absent = ":".to_string();
+    for path in stale {
+        absent.push_str(&format!(" && [ ! -e {path} ]"));
+    }
+    exec_checked(&connection, &absent)
+        .await
+        .expect("files of the stale deployment were left behind");
+    exec_checked(&connection, &format!("[ -e {kept} ] && rm -f {kept}"))
+        .await
+        .expect("the stale auth file backup was removed");
+
+    // A server that runs but cannot be reached must not be replaced. Port 1
+    // stands in for a server bound to an address the client cannot reach.
+    let unreachable = ServerClient::new(&test_host(), 1, None);
+    let error = deployment
+        .install_and_launch(
+            &connection,
+            &unreachable,
+            &other_binary,
+            &sha256_hex(&other_binary),
+            None,
+        )
+        .await
+        .expect_err("an unreachable running server was replaced");
+    assert!(error.to_string().contains("is unreachable"), "{error}");
+    let health = probe_health(&client).await.unwrap().unwrap();
+    assert_eq!(health.executable_sha256, sha256_hex(&binary));
+    connection.close().await;
+}
+
+/// Held by the tests that start runs, since the instrument runs one at a time.
+static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Wait for the previous run's "experiment" log to close, as qslib does
+/// before defining a protocol. The run title clears before the run's thread
+/// deletes its protocol and its log, and a run started in between fails
+/// with `LogExists`.
+async fn wait_for_run_log_closed(conn: &QSConnection) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let logs = conn
+            .send_command_bytes(b"LOGGer:LIST*".as_slice())
+            .await
+            .unwrap()
+            .get_response()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_string();
+        if !logs.split_whitespace().any(|log| log == "experiment") {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the previous run's log stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Define a one-stage protocol of `cycles` cycles holding at 50 °C for
+/// `hold_s` seconds, and start it as `run_name`, without collection.
+async fn start_hold_run(conn: &QSConnection, run_name: &str, cycles: u32, hold_s: u32) {
+    wait_for_run_log_closed(conn).await;
+    let protocol = format!(
+        "PROTOCOL -volume=50 -runmode=standard {run_name} <multiline.protocol>\n\
+         \tSTAGE -repeat={cycles} 1 STAGE_1 <multiline.stage>\n\
+         \t\tSTEP 1 <multiline.step>\n\
+         \t\t\tRAMP 50 50 50 50 50 50\n\
+         \t\t\tHOLD {hold_s}\n\
+         \t\t</multiline.step>\n\
+         \t</multiline.stage>\n\
+         </multiline.protocol>"
+    );
+    conn.send_command_bytes(protocol.as_bytes())
+        .await
+        .unwrap()
+        .get_response()
+        .await
+        .unwrap()
+        .unwrap();
+    let start = format!("RP -samplevolume=50 -runmode=standard {run_name} {run_name}");
+    let mut reply = conn.send_command_bytes(start.as_bytes()).await.unwrap();
+    assert!(matches!(
+        reply.recv_initial().await.unwrap(),
+        qslib::parser::MessageResponse::Next { .. }
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = RunStatusQuery
+            .send(conn)
+            .await
+            .unwrap()
+            .receive_response()
+            .await
+            .unwrap()
+            .unwrap();
+        if status.name == run_name && status.stage >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run did not start: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn wait_for_no_run(conn: &QSConnection, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while conn.get_current_run_name().await.unwrap().is_some() {
+        assert!(std::time::Instant::now() < deadline, "run did not end");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// `stop_current_run` returns once the stop is requested, while the run
+/// finishes its current cycle.
+#[tokio::test]
+#[ignore]
+async fn test_real_stop_returns_before_the_cycle_ends() {
+    let _run = RUN_LOCK.lock().await;
+    let conn = connect_authenticated(&test_host(), tcp_port(), ConnectionType::TCP).await;
+    conn.set_access_level(AccessLevel::Controller)
+        .await
+        .unwrap();
+    let run_name = format!("rsstop{}", std::process::id());
+    start_hold_run(&conn, &run_name, 2, 300).await;
+
+    let started = std::time::Instant::now();
+    let stopped = conn.stop_current_run().await;
+    let still_running = conn.get_current_run_name().await.unwrap();
+    if !matches!(stopped, Ok(Ok(()))) || still_running.is_none() {
+        let _ = conn.abort_current_run().await;
+    }
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(still_running.as_deref(), Some(run_name.as_str()));
+    wait_for_no_run(&conn, Duration::from_secs(700)).await;
+}
+
+/// `abort_current_run` ends a run and leaves no run flag behind.
+#[tokio::test]
+#[ignore]
+async fn test_real_abort_current_run() {
+    let _run = RUN_LOCK.lock().await;
+    let conn = connect_authenticated(&test_host(), tcp_port(), ConnectionType::TCP).await;
+    conn.set_access_level(AccessLevel::Controller)
+        .await
+        .unwrap();
+    let run_name = format!("rsabort{}", std::process::id());
+    start_hold_run(&conn, &run_name, 600, 1).await;
+
+    let aborted = conn.abort_current_run().await;
+    assert!(matches!(aborted, Ok(Ok(()))), "{aborted:?}");
+    wait_for_no_run(&conn, Duration::from_secs(60)).await;
+    let flags = conn
+        .send_command_bytes(b"FLAG*".as_slice())
+        .await
+        .unwrap()
+        .get_response()
+        .await
+        .unwrap()
+        .unwrap()
+        .to_string();
+    assert!(!flags.to_lowercase().contains("runflag"), "{flags}");
 }

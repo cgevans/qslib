@@ -1,0 +1,214 @@
+name: Simulator integration
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+  # Pushes and pull requests use the simulator version in
+  # vars.SIMULATOR_MACHINE_ARGS; a manual run can choose another.
+  workflow_dispatch:
+    inputs:
+      firmware:
+        description: InstrumentServer version to run the simulator with
+        type: choice
+        options:
+          - "1.6.0"
+          - "1.5.1"
+          - "1.3.2"
+        default: "1.6.0"
+      runner:
+        description: Runner label to run on
+        type: string
+        default: docker
+
+# Pushes each get their own group, so that every merge is tested, and manual
+# runs for different firmware versions or runners do not cancel each other.
+concurrency:
+  group: simulator-${{ forge.event_name == 'push' && forge.sha || forge.ref }}-${{ inputs.firmware }}-${{ inputs.runner }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    name: Rust and Python sim tests
+    if: >-
+      ${{ (forge.server_url == 'https://git.costi.net' ||
+           forge.server_url == 'https://git.costi.net/') &&
+          (forge.event_name != 'pull_request' ||
+           forge.event.pull_request.head.repo.full_name == forge.repository) }}
+    runs-on: ${{ inputs.runner || 'docker' }}
+    container:
+      image: git.costi.net/constantine-instruments/rust-ci@sha256:7af70880e8ad14dc78aebf6ffc624c7b465ef5448491bf49c1effc480db0e515
+      # rust-1.100.0-node26-trixie-r2
+      credentials:
+        username: ${{ secrets.SIMULATOR_REGISTRY_USER }}
+        password: ${{ secrets.SIMULATOR_REGISTRY_TOKEN }}
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      # The simulator joins this job's container network under this name.
+      QSLIB_TEST_MACHINE: instrument
+      QSLIB_TEST_PORT: "7000"
+      QSLIB_TEST_SSL_PORT: "7443"
+      QSLIB_TEST_SSL: "false"
+      QSLIB_TEST_PASSWORD: correctpassword
+      # qslib-server listens on this port inside the simulator. It must be
+      # below the ephemeral port range (32768-60999), or an outgoing
+      # connection there can hold it and the server cannot bind.
+      QSLIB_TEST_SERVER_PORT: "27500"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      SIMCTL_PROJECT: qslib-sim-${{ forge.run_id }}-${{ forge.run_attempt }}
+      SIMULATOR_FIRMWARE: ${{ inputs.firmware }}
+
+    steps:
+      - name: Check out qslib
+        uses: https://code.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Find Rust version and cache folders
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl
+          echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "QSLIB_TEST_SERVER_BINARY=$PWD/target/x86_64-unknown-linux-musl/min-size/qslib-server" >> "$GITHUB_ENV"
+          {
+            echo "paths<<EOF"
+            echo "$CARGO_HOME/registry/index"
+            echo "$CARGO_HOME/registry/cache"
+            echo "$CARGO_HOME/git/db"
+            uv cache dir
+            echo target
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore dependencies
+        id: cache
+        uses: https://code.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.toolchain.outputs.paths }}
+          key: simulator-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'uv.lock') }}
+          restore-keys: simulator-${{ steps.toolchain.outputs.hash }}-
+
+      - name: Check out simulator
+        uses: https://code.forgejo.org/actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ vars.SIMULATOR_REPOSITORY }}
+          ref: ${{ vars.SIMULATOR_REF }}
+          path: .simulator
+          token: ${{ secrets.SIMULATOR_REPOSITORY_TOKEN }}
+          persist-credentials: false
+
+      - name: Load immutable simulator images
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          with open(".simulator/images.lock.json") as source:
+              images = json.load(source)["published"]
+          version = os.environ.get("SIMULATOR_FIRMWARE")
+          if version:
+              servers = images.get("servers", {})
+              if version not in servers:
+                  raise SystemExit(f"no published simulator image for {version}")
+              images["server"] = servers[version]
+              print(f"Firmware {version}: {images['server']}")
+          with open(os.environ["GITHUB_ENV"], "a") as environment:
+              for kind in ("server", "gateway"):
+                  reference = images[kind]
+                  assert isinstance(reference, str) and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", reference), kind
+                  print(f"SIMULATOR_{kind.upper()}_IMAGE={reference}", file=environment)
+          PY
+
+      - name: Authenticate to private registry
+        shell: bash
+        env:
+          REGISTRY_USER: ${{ secrets.SIMULATOR_REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.SIMULATOR_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$REGISTRY_USER"
+          test -n "$REGISTRY_TOKEN"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
+          printf '%s' "$REGISTRY_TOKEN" | DOCKER_CONFIG="$RUNNER_TEMP/docker-config" docker login \
+            --username "$REGISTRY_USER" \
+            --password-stdin git.costi.net
+
+      - name: Start clean sim
+        uses: ./.forgejo/actions/simulator
+        with:
+          args: >-
+            ${{ vars.SIMULATOR_MACHINE_ARGS }}
+            ${{ inputs.firmware && format('--version {0}', inputs.firmware) || '' }}
+
+      # The Rust tests include one that deploys this binary.
+      - name: Build static qslib-server for deployment
+        run: cargo build --locked -p qslib-server --target x86_64-unknown-linux-musl --profile min-size
+
+      - name: Run complete Rust real-machine tests
+        run: cargo test --locked --test real_integration -- --ignored --test-threads=4
+
+      - name: Reset simulator before Python tests
+        working-directory: .simulator
+        run: ./simctl reset
+
+      - name: Build qslib Python environment
+        run: |
+          uv venv --python 3.13 --clear
+          uv sync --locked --group dev --python 3.13 --no-install-project
+          uv run --no-sync maturin develop --uv
+
+      - name: Configure server authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          token="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$token"
+          echo "QSLIB_TEST_SERVER_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Run complete Python real-machine tests
+        run: uv run --no-sync pytest -x tests/test_real.py --junitxml=simulator-results.xml
+
+      - name: Require HTTP coverage without skipped tests
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          cases = list(ET.parse("simulator-results.xml").iter("testcase"))
+          server_cases = [case for case in cases if "[server" in case.attrib["name"]]
+          assert server_cases, "No HTTP/server test variants were collected"
+          skipped = [case.attrib["name"] for case in cases if case.find("skipped") is not None]
+          assert not skipped, f"Integration tests were skipped: {skipped}"
+          print(f"Ran {len(cases)} integration tests, including {len(server_cases)} HTTP/server variants")
+          PY
+
+      - name: Print server diagnostics on failure
+        if: failure()
+        working-directory: .simulator
+        run: ./simctl data-file qslib-server.log || true
+
+      - name: Remove workspace build output before saving
+        if: forge.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clean -p qslib -p qslib-core -p qslib-server
+          cargo clean -p qslib-core -p qslib-server --target x86_64-unknown-linux-musl --profile min-size
+          uv cache prune --ci
+
+      - name: Save dependencies
+        if: forge.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: https://code.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.toolchain.outputs.paths }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Remove registry credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/docker-config"

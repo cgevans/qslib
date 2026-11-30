@@ -6,22 +6,222 @@ SPDX-License-Identifier: EUPL-1.2
 
 # Changelog
 
-## Unreleased
+## Version 0.16.0-alpha.1
 
-- Fixed plotting of a run that is still in progress: its last stage has no end time,
-  which raised a `TypeError`.
-- Stage lines are now drawn whenever the stage boundary is in view, rather than only
-  when the whole stage is.  Their annotations now appear in `plot_over_time`, and both
-  are placed correctly for time units other than hours.
-- `Experiment.stages` now always has the same columns, and exists for an experiment
-  with no message log.
-- A run that ended, was aborted or was stopped during its first stage now records an
-  end time for that stage.
-- Fixed `Experiment.plot_over_time` raising `NameError` when given a sequence of axes,
-  which is how the temperature axes are supplied.
-- Removed stray debug `print`s from `Experiment.plot_over_time` and stage annotation,
-  and from a failed protocol XML parse, and stopped logging the arguments of every
-  machine status at INFO.
+*This section was written by an LLM (Claude Fable 5.2) for Constantine Evans,
+condensing longer entries that were partly written with LLM assistance.
+Changes are relative to 0.15.3.*
+
+### Main changes
+
+- Added qslib-server, an optional HTTP server that runs on the instrument,
+  and support for it in `Machine` (`backend="qslib"`, or `backend="auto"` to
+  probe for it). Direct SCPI remains the default. See "qslib-server" below.
+- Copying a run from the machine is faster and tolerates interruption: files
+  are read in groups, a later sync copies only new and changed files, and
+  acquisition images can be left out.
+- Several faults in reading the instrument's replies are fixed. They could
+  make a command time out, or hold up every later reply on the connection.
+- Stopping and aborting runs no longer fail or time out when the run has in
+  fact stopped.
+- Added protocol timing estimates (`qslib.timing`) and `Step.ramp_rate`.
+- Experimental communication support for the QuantStudio 6 Pro (firmware
+  1.4.0). Note that support is currently very rudimentary.
+
+### Changes that may require changes to your code
+
+- `Stage.label` is now `Stage.instrument_label`, with no alias. It is the
+  stage's label in the instrument's protocol format, not a description.
+- `Stage.stepped_ramp(points_per_step=n)` now emits `n` separate steps rather
+  than one step repeated `n` times. The instrument holds for the full time
+  before collecting at each point of a repeated step, so each point took
+  about twice as long as asked for. Temperatures and requested times are
+  unchanged. `Protocol.validate` warns about a collecting step with a repeat.
+- `Protocol.dataframe` had the names of its cycle and step index levels the
+  wrong way round. The index is now named `stage, cycle, step, point`, in the
+  order the data always had.
+- The `seconds` and `hours` columns of `Experiment.events` are now numbers in
+  those units. They were durations.
+- `RunStatus.point` is -1 when no run is in progress. It used to keep the
+  last point of the previous run.
+- A protocol read from `tcprotocol.xml` (`Protocol.from_xml`) now has `pcr`
+  off for every step. The file does not record the option, and it was set on.
+- `Machine.define_protocol` and `Experiment.run` raise `ValueError` for a
+  protocol name the instrument cannot run. Names may contain only letters,
+  digits, `_` and `-`, must not start with `-`, and must not look like a
+  boolean or a number other than a plain whole number. `Protocol.validate`
+  warns about such names.
+- `Experiment.run` on an instrument in the `Error` state raises
+  `MachineInErrorError`, which lists the instrument's recent fatal errors and
+  is not a subclass of `MachineBusyError`.
+- `Machine.authenticate` raises `AuthError` for a rejected password, rather
+  than `CommandError`.
+- `Machine.restart_system` refuses to restart during a run unless given
+  `force=True`.
+- `Machine.stop_current_run` returns once the instrument shows that the stop
+  has been requested, rather than when the run stops at the end of its cycle.
+- `Experiment.run(overwrite="incomplete")` refuses to replace a run that
+  completed but has not been collected, raising
+  `AlreadyExistsUncollectedError`. `overwrite=True` still replaces it.
+- `Experiment.sync_from_machine` raises `SyncIncompleteError` when some files
+  could not be copied. Such failures were only logged before.
+- The `include_tiffs` argument of `Experiment.sync_from_machine` is replaced
+  by `include_images`. The old name still works, with a `DeprecationWarning`.
+- Removed `Machine.generate_random_key`. Its `RAND?` command does different
+  things on different firmware versions.
+- Removed the `monitor` extra and the `qs-monitor` console script, whose
+  module was not part of the package. qs-monitor is a separate program.
+- Linux wheels are built for manylinux 2.28 (glibc 2.28 or later) rather
+  than manylinux 2014.
+
+### Running and controlling the instrument
+
+- `Machine.abort_current_run` succeeds when the instrument's `AbortRun` fails
+  with an internal error or `NoSuchFlag` after the run has stopped, and then
+  does the cleanup that `AbortRun` skipped. `AbortRun` is allowed two minutes
+  to reply.
+- `Machine.run_status` reports a paused run as `Paused`.
+- `Machine.restart_system` now restarts the InstrumentServer along with the
+  Android interface. Added `Machine.restart_machine`, which reboots the
+  instrument's computer. The documentation of both describes what the
+  instrument does with a run interrupted this way.
+- Added `Machine.errors`, which returns entries of the instrument's error
+  log. `qslib machine-status` lists recent fatal errors for an instrument in
+  the `Error` state, and `qslib machine-power` no longer describes such an
+  instrument as running a run.
+- `Experiment.run(overwrite=True)` now succeeds in replacing a run folder
+  that has not been collected, and no longer takes a folder whose name only
+  ends with the run's name as an existing run.
+- Added `Experiment.change_plate_setup`, which replaces the samples in the
+  plate setup of a run on the machine, and `Machine.get_plate_setup` and
+  `Machine.set_plate_setup`.
+- `Machine.run_command` and `Machine.run_command_to_bytes` take a reply
+  timeout for long-running commands.
+- `QSConnection.set_access_level` accepts access level names in any case.
+
+### Protocols
+
+- Added `Step.ramp_rate`, a percentage of the run mode's ramp rate.
+- Added `qslib.timing`, `Protocol.estimate_timeline` and
+  `Machine.get_timing_profile`, which estimate how long a protocol will take
+  from the instrument's ramp and optics settings. No empirical ramp
+  calibration is included. `Protocol.dataframe` and `Stage.dataframe` remain
+  a simple view with a fixed ramp rate.
+- Fixed stage labels and protocol names that need quoting being written
+  unquoted, so that the instrument rejected the protocol, and stage labels
+  being dropped when a protocol was read back from the instrument.
+- `Protocol` copies the list of stages it is given, and `Protocol.validate`
+  no longer changes stages shared with another protocol.
+- Fixed reading the protocol name from a run's message log, which took the
+  run name instead.
+
+### Copying run data
+
+- `Experiment.sync_from_machine` compares file sizes as well as modification
+  times, never leaves a partly copied file in place, and records what it has
+  copied (in `.qslib-transfer.json`, which is not saved into EDS files) so
+  that later syncs skip unchanged files. It takes a `progress` callback.
+- `Experiment.sync_from_machine` works after the instrument has collected
+  the run, updating from the stored EDS file. If the instrument is still
+  writing that file, it raises `RunBeingCollectedError`, and the sync can be
+  repeated later.
+- `Experiment.from_running` copies the run folder file by file, as a sync
+  does, rather than as one archive, which failed if the instrument deleted a
+  file meanwhile. `method="zip"` or `method="files"` chooses for
+  `from_running` and `from_uncollected`.
+- `include_images` is accepted by `Experiment.from_running`,
+  `from_uncollected`, `from_machine_storage`, `from_machine` and
+  `latest_from_machine`, by `Machine.load_run_from_storage`, and by
+  `qslib copy` as `--images/--no-images`. Images are left out by default
+  for a run that has not been collected, and included from storage. Where possible they
+  are not transferred at all when left out.
+- Added `Machine.read_files` and `Machine.read_dir_files`, which read many
+  files in groups and leave out files that no longer exist, and
+  `Machine.download_file`, which replaces the local copy only when the
+  download is complete.
+- `Machine.read_dir_as_zip` takes a `timeout` (10 minutes by default) and a
+  list of `files`, and raises `FileNotFoundError` for a missing directory.
+- `Machine.list_runs_in_storage` and `qslib get-eds` find a run given by its
+  exact name. Only patterns ending in `*` matched before.
+
+### Data and plots
+
+- Polars 2 is allowed. Polars 1.21 remains the oldest version allowed.
+- `Experiment.plot_over_time` again plots only the stages selected with
+  `stages`. Every stage had been plotted since plotting moved to Polars.
+- Fixed `Experiment.plot_over_time` failing for a run still in progress, and
+  when given a sequence of axes.
+- Fixed event annotations shading the periods when the drawer was shut
+  rather than open.
+- Stage lines are drawn whenever the stage boundary is in view, and are
+  placed correctly for time units other than hours.
+- A slice of stages with a negative step selects what the same `range`
+  would. `plot_over_time_altair` takes the same stage selections as
+  `plot_over_time`.
+- `Experiment.stages` always has the same columns, exists for an experiment
+  with no message log, and has an end time for a run that ended during its
+  first stage.
+
+### Instrument communication
+
+- Instrument messages of several lines are received whole. Only their first
+  line was kept before.
+- A reply is no longer cut off after 30 seconds while its data is still
+  arriving.
+- Fixed replies that never reached their command, which then timed out:
+  replies containing other tags inside a quoted value (such as the traceback
+  of an instrument internal error), replies with a closing tag and no opening
+  one, and error replies to commands the instrument could not parse.
+- Fixed text that only resembles a tag, such as `<string>` or a Python
+  object description in an error message, holding up that reply and every
+  later one on the connection.
+- A run progress reply with no stage, cycle or step, as between stages, is
+  read rather than rejected.
+- Fixed authentication failing when the instrument's challenge was made only
+  of digits.
+
+### qslib-server
+
+- qslib-server is a single ARMv7 binary that runs on the instrument. Over
+  HTTP it provides instrument status and control, runs, an event stream that
+  can be resumed, the error log and system logs, file and archive transfers
+  that can be continued after interruption, and, if enabled, raw SCPI.
+  Requests carry a bearer token with an Observer or Controller role, and
+  changes to the instrument can be disabled by server options. See the
+  server documentation for details.
+- `Machine(..., backend="qslib")` uses the server, on port 7500 by default,
+  and `Machine` and `Experiment` then use it for what it offers.
+  `Machine.ensure_server` installs and starts a supplied binary from a
+  direct SCPI connection.
+- `qslib.server.ServerClient` is the Python client. It calls the Rust
+  client, `qslib::server_client`, which qs-monitor also uses.
+
+### Rust crates
+
+- New crate qslib-core holds the SCPI connection and parser shared by qslib,
+  qslib-server and qs-monitor. The `qslib` crate depends on it.
+- Removed the `simd` feature. `memchr` and winnow's `simd` feature are
+  always used.
+- `QSConnection::authenticate` returns a rejected password as
+  `CommandError::CommandError`, and a timeout or disconnection as
+  `CommandError::ParseResponseError`, rather than
+  `CommandError::InternalError`.
+- `QSConnection::stop_current_run`, `stop_run`, `abort_current_run` and
+  `abort_run` behave as the `Machine` methods above do.
+- `QSConnection::get_running_protocol_string` fails unless the instrument
+  returns exactly a name, sample volume and run mode.
+- Removed `MsgReceiveError::MismatchedCloseTag` and
+  `MsgReceiveError::UnexpectedCloseTag`, which no longer occur.
+- Added `ErrorLogQuery`, `ErrorCountQuery`, `ErrorLogEntry` and
+  `RunProgress::reports_no_stage`.
+
+### qs-monitor and releases
+
+- qs-monitor is released as a Linux x86-64 bundle with the matching
+  qslib-server binary and an installer. See `qs-monitor/CHANGELOG.md` for
+  its changes.
+- Releases include a static ARMv7 `qslib-server` binary and the qs-monitor
+  bundle, with SHA-256 checksums.
 
 ## Version 0.15.3
 
@@ -39,7 +239,7 @@ SPDX-License-Identifier: EUPL-1.2
 - `Experiment.plot_over_time_altair` now accepts well names as well as sample names, as
   `Experiment.plot_over_time` does.
 - Removed a stray `print` of the y-axis label from `Experiment.plot_over_time`.
-- Fixed `Experiment.abort` failing when the experiment already had a machine.
+- Fixed `Experiment.abort` when the experiment already has a machine.
 - Loading an experiment no longer prints a Polars warning about column sortedness.
 - Added commands for querying and setting the status led.
 - Compress EDS archives written by `Experiment.save_file()` with ZIP deflate, including file and in-memory outputs.
@@ -55,7 +255,6 @@ SPDX-License-Identifier: EUPL-1.2
 
 ## Version 0.15.2
 
-(Generated with LLM assistance.)
 
 ### Protocol fixes
 
@@ -78,7 +277,6 @@ SPDX-License-Identifier: EUPL-1.2
 
 ## Version 0.15.1
 
-(LLM-generated descriptions below.)
 
 ### Data fixes
 

@@ -22,6 +22,7 @@ from typing import (
     Generic,
     Iterable,
     List,
+    Literal,
     Optional,
     Sequence,
     Tuple,
@@ -41,12 +42,14 @@ from qslib import scpi_commands
 from qslib.data import FilterSet
 
 from ._util import _nowuuid
-from ._qslib import RunStatus
+from ._qslib import RunStatus, runnable_protocol_name_problem, stage_label_problem
 from .scpi_commands import SCPICommand, SCPICommandLike
 from .version import __version__
 
 if TYPE_CHECKING:  # pragma: no cover
     import matplotlib.pyplot as plt
+
+    from .timing import ProtocolTimeline, TimingProfile
 
 from pint.facets.plain import PlainUnit
 
@@ -72,6 +75,32 @@ _SECONDS = Q_("0 seconds").u
 _DEGC = Q_("0 °C").u
 
 log = logging.getLogger(__name__)
+
+
+def check_runnable_protocol_name(name: str) -> None:
+    """Check whether the instrument can run a protocol under this name.
+
+    *LLM-written.*
+
+    Parameters
+    ----------
+    name : str
+        A nonempty name of at most 128 UTF-8 bytes. Use only letters, digits,
+        underscores, and hyphens, and do not start with a hyphen. The same
+        rules apply when running a protocol through qslib-server.
+
+    Raises
+    ------
+    ValueError
+        If the name breaks these rules or the instrument would read it as a
+        different value. For example, ``123`` is allowed, but ``0123``,
+        ``1e5``, ``inf``, ``infinity``, and ``nan`` are not. The words
+        ``true``, ``false``, ``yes``, ``no``, ``on``, and ``off`` are also
+        rejected. The checks for these words and special numbers ignore
+        letter case.
+    """
+    if problem := runnable_protocol_name_problem(name):
+        raise ValueError(problem)
 
 
 def _check_unit_or_fail(val: PlainQuantity, unit: str | PlainUnit) -> None:
@@ -311,7 +340,7 @@ def _filtersequence(x: Sequence[str | FilterSet]) -> Sequence[FilterSet]:
 
 @attr.define
 class HACFILT(ProtoCommand):
-    """Sets filters for :class:`HoldAndCollect` ."""
+    """Sets filters for :class:`~qslib.protocol.HoldAndCollect` ."""
 
     filters: Sequence[FilterSet] = attr.field(
         converter=_filtersequence,
@@ -560,34 +589,44 @@ class Step(CustomStep):
     """
     A normal protocol step, of a hold and possible collection.
 
+    *Partly LLM-written.*
+
     Parameters
     ----------
 
-    time: int
+    time : int
         The step time setting, in seconds.
-    temperature: float | Sequence[float]
+    temperature : float or sequence of float
         The temperature hold setting, either as a float (all zones the same) or a sequence
         (of correct length) of floats setting the temperature for each zone.
-    collect
+    collect : bool or None, optional
         Collect fluorescence data?  If None (default), collect only if the Step has an explicit
         filters setting.
-    temp_increment: float
-        Amount to increment all zone temperatures per cycle on and after :any:`temp_incrementcycle`.
-    temp_incrementcycle: int (default 2)
-        First cycle to start the increment changes. Note that the default in QSLib is 2, not 1 (as in AB's software),
-        so that leaving this alone makes sense (the first cycle will be at :any:`temperature`, the next at
-        :code:`temperature + temp_incrementcycle`.
+    temp_increment : float
+        Amount to increment all zone temperatures per cycle on and after
+        ``temp_incrementcycle``.
+    temp_incrementcycle : int, default 2
+        The first cycle to apply the increment. At the default value of 2, the
+        first cycle uses ``temperature`` and the next uses
+        ``temperature + temp_increment``.
     time_increment : float
     time_incrementcycle : int
         The same settings for time per cycle.
-    filters : Sequence[FilterSet | str] (default empty)
-        A list of filter pairs to collect, either using :any:`FilterSet` or a string like "x1-m4".  If collect is
+    filters : sequence of FilterSet or str, optional
+        A list of filter pairs to collect, either using
+        :class:`qslib.data.FilterSet` or a string like ``"x1-m4"``. If collect is
         True and this is empty, then the filters will be set by the Protocol.
+    ramp_rate : float, default 100.0
+        Percentage of the run-mode ramp rate to use.  This is serialized as
+        the InstrumentServer ``RAMP -rate`` option; it is not a temperature
+        rate in degrees per second.
 
     Notes
     -----
 
-    This currently does not support step-level repeats, which do exist on the machine.
+    Use separate steps instead of ``repeat`` when collecting data. The
+    instrument waits for the hold to finish before collecting in a repeated
+    step. In separate steps the hold and collection can overlap.
     """
 
     time: PlainQuantity = attr.field(converter=_wrap_seconds, on_setattr=attr.setters.convert)
@@ -616,6 +655,7 @@ class Step(CustomStep):
     quant: bool = True
     tiff: bool = False
     repeat: int = 1
+    ramp_rate: float = attr.field(default=100.0, converter=float, validator=attr.validators.gt(0.0))
     _default_filters: Sequence[FilterSet] = attr.field(default=tuple())
     _classname: ClassVar[str] = "Step"
 
@@ -646,6 +686,8 @@ class Step(CustomStep):
         if self.quant != other.quant:
             return False
         if self.tiff != other.tiff:
+            return False
+        if self.ramp_rate != other.ramp_rate:
             return False
         return True
 
@@ -753,8 +795,8 @@ class Step(CustomStep):
                 elems.append(f"{_durformat(self.time_increment)}/cycle")
                 if self.time_incrementcycle != 2:
                     elems[-1] += f" from cycle {self.time_incrementcycle}"
-        # if self.ramp_rate != 1.6:
-        #    elems.append(f"{self.ramp_rate} °C/s ramp")
+        if self.ramp_rate != 100.0:
+            elems.append(f"{str(self.ramp_rate).removesuffix('.0')}% ramp rate")
         s = f"{index}. " + ", ".join(elems)
 
         if self.collects:
@@ -824,6 +866,7 @@ class Step(CustomStep):
                     self.temp_increment,
                     self.temp_incrementcycle,
                     self._machine_temp_incrementpoint,
+                    self.ramp_rate,
                 ),
                 HACFILT(self.filters),
                 HoldAndCollect(
@@ -843,6 +886,7 @@ class Step(CustomStep):
                     self.temp_increment,
                     self.temp_incrementcycle,
                     self._machine_temp_incrementpoint,
+                    self.ramp_rate,
                 ),
                 Hold(
                     self.time,
@@ -881,15 +925,41 @@ def _maybelist_cs(x: CustomStep | Sequence[CustomStep]) -> Sequence[CustomStep]:
 
 @attr.define
 class Stage(ProtoCommand):
-    """A Stage in a protocol, composed of :class:`Step` s with a possible repeat."""
+    """A Stage in a protocol, composed of :class:`Step` s with a possible repeat.
+
+    *LLM-written.*
+
+    Parameters
+    ----------
+    steps : CustomStep or sequence of CustomStep
+        Steps to run in each cycle of the stage.
+    repeat : int, optional
+        Number of cycles. The default is 1.
+    index : int or None, optional
+        Stage number, starting at 1. If unset, the protocol supplies the
+        stage number when it is written to the instrument.
+    instrument_label : str or None, optional
+        Label in the instrument's protocol. If unset, use ``STAGE_<index>``.
+        qslib-server accepts labels of 1 to 128 characters using ASCII
+        letters, digits, spaces, and ``_-.()``. :meth:`Protocol.validate`
+        warns about other labels.
+    """
 
     steps: Sequence[CustomStep] = attr.field(converter=_maybelist_cs)
     repeat: int = 1
     index: int | None = None
-    label: str | None = None
+    _instrument_label: str | None = None
     _default_filters: Sequence[FilterSet] = attr.field(default=tuple())
     _classname: ClassVar[str] = "Stage"
     _names: ClassVar[Sequence[str]] = ("STAGe",)
+
+    @property
+    def instrument_label(self) -> str | None:
+        return self._instrument_label
+
+    @instrument_label.setter
+    def instrument_label(self, value: str | None) -> None:
+        self._instrument_label = value
 
     @property
     def step(self) -> _NumOrRefIndexer[CustomStep]:
@@ -902,7 +972,11 @@ class Stage(ProtoCommand):
             return False
         if (self.index is not None) and (other.index is not None) and self.index != other.index:
             return False
-        if (self.label is not None) and (other.label is not None) and self.label != other.label:
+        if (
+            (self._instrument_label is not None)
+            and (other._instrument_label is not None)
+            and self._instrument_label != other._instrument_label
+        ):
             return False
         return self.steps == other.steps
 
@@ -921,6 +995,8 @@ class Stage(ProtoCommand):
         start_increment: bool = False,
     ) -> Stage:
         """Hold at a series of temperatures, from one to another.
+
+        *Partly LLM-written.*
 
         Parameters
         ----------
@@ -949,6 +1025,9 @@ class Stage(ProtoCommand):
             if the change is more than 5%.  Sign is ignored.  If
             doing a multi-temperature change, then this is the
             maximum temperature step.
+        points_per_step : int, optional
+            The number of data collections at each temperature (default 1).
+            The time at each temperature is divided equally among them.
         collect
             Collect data?  If None, collects data if filters is set explicitly.
         filters
@@ -1022,6 +1101,11 @@ class Stage(ProtoCommand):
 
         step_time = cast(IntQuantity, total_time / n_steps).round()
 
+        # Each point is a separate step, rather than one step repeated.  A step-level
+        # repeat is run inside the instrument's REPeat wrapper, which makes the
+        # otherwise asynchronous temperature hold finish before acquisition starts,
+        # nearly doubling the dwell time.  Separate steps hold and acquire together, as
+        # intended.
         if not multistep:
             return cls(
                 [
@@ -1032,8 +1116,8 @@ class Stage(ProtoCommand):
                         temp_increment=temp_increment,
                         filters=filters,
                         temp_incrementcycle=(1 if start_increment else 2),
-                        repeat=points_per_step,
                     )
+                    for _ in range(points_per_step)
                 ],
                 repeat=n_steps,
             )
@@ -1047,9 +1131,9 @@ class Stage(ProtoCommand):
                     from_temperature + (step_i + (1 if start_increment else 0)) * temp_increment,
                     collect=collect,
                     filters=filters,
-                    repeat=points_per_step,
                 )
                 for step_i in range(0, n_steps)
+                for _ in range(points_per_step)
             ]
         )
 
@@ -1067,7 +1151,7 @@ class Stage(ProtoCommand):
 
         Parameters
         ----------
-        temperatures
+        temperature
             The temperature or temperatures to hold.  If not strings or quantities, the value/values are
             interpreted as °C.
         total_time
@@ -1141,14 +1225,21 @@ class Stage(ProtoCommand):
             s += f", repeat={self.repeat}"
         if self.index:
             s += f", index={self.index}"
-        if self.label:
-            s += f", label={self.label}"
+        if self._instrument_label:
+            s += f", instrument_label={self._instrument_label}"
         s += ")"
         return s
 
     def dataframe(self, start_time: float = 0, previous_temperatures: list[float] | None = None) -> pd.DataFrame:
         """
         Create a dataframe of the steps in this stage.
+
+        *Partly LLM-written.*
+
+        The table assumes a fixed ramp rate of 1.6 °C/s. It does not account
+        for the ``ramp_rate`` of each :class:`Step`, run mode, sample volume, or the time spent
+        collecting data. For an estimate of instrument run time, use
+        :meth:`Protocol.estimate_timeline`.
 
         Parameters
         ----------
@@ -1161,6 +1252,12 @@ class Stage(ProtoCommand):
             A list of temperatures at the end of the previous stage, to allow
             calculation of ramp time.  If `None`, the ramp is assumed to take
             no time.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Step start and end times in seconds, temperatures in °C, and
+            collection flags, indexed by cycle, step, and point.
         """
 
         durations = np.array(
@@ -1180,19 +1277,11 @@ class Stage(ProtoCommand):
             ]
         )
         ramp_rates = [
-            1.6  # FIXME: should this be 1.56?
-            for _ in range(1, self.repeat + 1)
-            for step in self.steps
-            for point in range(1, step.repeat + 1)
+            1.6 for _ in range(1, self.repeat + 1) for step in self.steps for point in range(1, step.repeat + 1)
         ]
-        # np.array(
-        #    [step.ramp_rate for _ in range(1, self.repeat + 1) for step in self.body]
-        # )
         collect_data = np.array(
             [step.collects for _ in range(1, self.repeat + 1) for step in self.steps for _ in range(1, step.repeat + 1)]
         )
-
-        # FIXME: is this how ramp rates actually work?
 
         ramp_durations = np.zeros(len(durations))
         if previous_temperatures is not None:
@@ -1255,7 +1344,7 @@ class Stage(ProtoCommand):
         else:
             raise ValueError("No index.")
         args.append(index_to_use)
-        args.append(self.label or f"STAGE_{index_to_use}")
+        args.append(self._instrument_label or f"STAGE_{index_to_use}")
         args.append([step.to_scpicommand(stepindex=i + 1, **kwargs) for i, step in enumerate(self.steps)])
 
         return SCPICommand("STAGe", *args, comment=None, **opts)
@@ -1324,33 +1413,36 @@ ALLTEMPS = ["temperature_{}".format(i) for i in range(1, 7)]
 @attr.define
 class Protocol(ProtoCommand):
     """A run protocol for the QuantStudio.  Protocols encapsulate the temperature and camera
-    controls for an entire run.  They are composed of :class:`Stage`s, which may repeat for a
+    controls for an entire run.  They are composed of :class:`Stage` objects, which may repeat for a
     number of cycles, and the stages are in turn composed of Steps, which may be created for
     usual cases with :class:`Step`, or from SCPI commands.  Steps may repeat
     their contents as well, but this is not yet implemeted.
 
     Parameters
     ----------
-    stages: Iterable[Stage]
+    stages : iterable of Stage
         The stages of the protocol, likely :class:`Stage`.
-    stage: _NumOrRefIndexer[Stage]
-        A more convenient way of accessing the stages of the protocol, with
-        numbering that matches the machine.
-    name: str | None
+    name : str or None
         A protocol name. If not set, a timestamp will be used, unlike AB's uuid.
-    volume: float
+    volume : float
         The sample volume, in µL.
-    runmode: str | None
+    runmode : str or None
         The run mode.
-    covertemperature: float (default 105.0)
+    covertemperature : float, default 105.0
         The cover temperature
-    filters: Sequence[str]
+    filters : sequence of str
         A list of default filters that can be used by any collection commands
         that don't specify their own.
-    prerun: Sequence[SCPICommand]
+    prerun : sequence of SCPICommand
         Sets PRERUN.  *DO NOT USE THIS UNLESS YOU KNOW WHAT YOU ARE DOING*.
-    postrun: Sequence[SCPICommand]
+    postrun : sequence of SCPICommand
         Sets POSTRUN. *DO NOT USE THIS UNLESS YOU KNOW WHAT YOU ARE DOING*.
+
+    See Also
+    --------
+    stage :
+        A more convenient way of accessing the stages of the protocol, with
+        numbering that matches the machine.
 
     Notes
     -----
@@ -1360,7 +1452,7 @@ class Protocol(ProtoCommand):
     equal.
     """
 
-    stages: list[Stage] = attr.field(factory=list)
+    stages: list[Stage] = attr.field(factory=list, converter=list)
     name: str = attr.field(factory=lambda: "Prot_" + _nowuuid())
     volume: float = 50.0
     runmode: str = "standard"  # standard or fast... need to deal with this
@@ -1378,11 +1470,9 @@ class Protocol(ProtoCommand):
     @property
     def stage(self) -> _NumOrRefIndexer[Stage]:
         """
-        A more convenient view of :any:`Protocol.stages`.  This allows one-indexed access,
-        such that `protocol.stage[5] == protocol.stages[6]` is stage 5 of the protocol, in
-        the interpretation of tha machine.  Indexing can use slices, and is *inclusive*, so
-        `protocol.stage[5:6]` returns stages 5 and 6.  Getting, setting, and appending
-        stages are all supported through this interface.
+        A one-indexed view of ``Protocol.stages`` matching the machine's stage
+        numbering. Slices are inclusive, so ``protocol.stage[5:6]`` returns
+        stages 5 and 6. Getting, setting, and appending stages are supported.
         """
         return _NumOrRefIndexer(self.stages)
 
@@ -1410,6 +1500,7 @@ class Protocol(ProtoCommand):
             quant=step.quant,
             tiff=step.tiff,
             repeat=step.repeat,
+            ramp_rate=step.ramp_rate,
         )
 
     def _to_rust_stage(self, stage: Stage, stage_index: int) -> Any:
@@ -1430,7 +1521,7 @@ class Protocol(ProtoCommand):
             steps=rust_steps,
             repeat=stage.repeat,
             index=stage.index or stage_index,
-            label=stage.label,
+            label=stage._instrument_label,
             custom_step_scpi=custom_step_scpi,
         )
 
@@ -1500,7 +1591,16 @@ class Protocol(ProtoCommand):
 
     @property
     def dataframe(self) -> pd.DataFrame:
-        "A DataFrame of the temperature protocol."
+        """A nominal DataFrame representation of the temperature protocol.
+
+        *Partly LLM-written.*
+
+        Use this table to plot the programmed temperatures. Like
+        :meth:`Stage.dataframe`, it assumes a fixed ramp rate of 1.6 °C/s
+        and does not account for the ``ramp_rate`` of each :class:`Step`, run mode, sample
+        volume, or collection time. For an estimate of instrument run time,
+        use :meth:`estimate_timeline`.
+        """
         dataframes: list[pd.DataFrame] = []
 
         stage_start_time = 0.0
@@ -1517,7 +1617,70 @@ class Protocol(ProtoCommand):
         return pd.concat(
             dataframes,
             keys=range(1, len(dataframes) + 1),
-            names=["stage", "step", "cycle", "point"],
+            names=["stage", "cycle", "step", "point"],
+        )
+
+    def estimate_timeline(
+        self,
+        profile: "TimingProfile",
+        *,
+        ramp_model: Literal["vendor", "calibrated"] = "vendor",
+        initial_temperature: float = 25.0,
+    ) -> "ProtocolTimeline":
+        """Estimate when each step and data collection of the protocol will happen.
+
+        *Partly LLM-written.*
+
+        The estimate includes the time taken to change temperature and to
+        collect data.
+
+        Parameters
+        ----------
+        profile : TimingProfile
+            Timing information for the machine, from
+            :meth:`Machine.get_timing_profile <qslib.machine.Machine.get_timing_profile>`,
+            or from :meth:`TimingProfile.for_block <qslib.timing.TimingProfile.for_block>`
+            if you are not connected to a machine.
+        ramp_model : {'vendor', 'calibrated'}, optional
+            ``'vendor'`` (default) uses the manufacturer's ramp rates.
+            ``'calibrated'`` uses measured ramp times, for a profile that
+            has them.
+        initial_temperature : float, optional
+            The temperature (°C) before the protocol starts. The default is 25.
+
+        Returns
+        -------
+        ProtocolTimeline
+            Tables of the steps and data collections, and the total duration
+            in seconds. See :class:`~qslib.timing.ProtocolTimeline`.
+
+        Raises
+        ------
+        ProfileMismatchError
+            If the profile was made for a different sample volume, run mode
+            or number of zones than the protocol uses.
+        MissingExposureError
+            If a step collects data but has no filters set.
+        UnsupportedTimingCommandError
+            If the protocol contains custom commands whose timing is not known.
+
+        Examples
+        --------
+        A 20 second hold at 60 °C, including the time to heat from 25 °C:
+
+        >>> from qslib import Protocol, Stage, TimingProfile
+        >>> protocol = Protocol([Stage.hold_at(60, 20)], volume=35)
+        >>> profile = TimingProfile.for_block(18, protocol.volume, protocol.runmode)
+        >>> protocol.estimate_timeline(profile).total_duration
+        41.25
+        """
+        from .timing import estimate_protocol_timeline
+
+        return estimate_protocol_timeline(
+            self,
+            profile,
+            ramp_model=ramp_model,
+            initial_temperature=initial_temperature,
         )
 
     @property
@@ -1568,7 +1731,25 @@ class Protocol(ProtoCommand):
     def plot_protocol(
         self, ax: Optional[plt.Axes] = None
     ) -> Tuple[plt.Axes, Tuple[List[plt.Line2D], List[plt.Line2D]]]:
-        "A plot of the temperature and data collection points."
+        """A plot of the temperature and data collection points.
+
+        *Partly LLM-written.*
+
+        Lines show the set temperature of each zone over time, and dots show
+        data collections.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes, optional
+            An axes to put the plot on. If not provided, a new figure is created.
+
+        Returns
+        -------
+        ax : matplotlib.axes.Axes
+            The axes of the plot.
+        lines : tuple of list of matplotlib.lines.Line2D
+            The temperature lines, and the data collection points, for each zone.
+        """
 
         import matplotlib.pyplot as plt
 
@@ -1643,6 +1824,7 @@ class Protocol(ProtoCommand):
                         quant=rstep.quant,
                         tiff=rstep.tiff,
                         repeat=rstep.repeat,
+                        ramp_rate=rstep.ramp_rate,
                     )
                     if rstep.default_filters:
                         step._default_filters = [FilterSet.fromstring(f) for f in rstep.default_filters]
@@ -1656,8 +1838,7 @@ class Protocol(ProtoCommand):
                     ]
                     steps.append(CustomStep(body_cmds))
             stage = Stage(steps, rs.repeat)
-            stage._index = rs.index
-            stage._label = rs.label
+            stage._instrument_label = rs.label
             if rs.default_filters:
                 stage._default_filters = [FilterSet.fromstring(f) for f in rs.default_filters]
             stages.append(stage)
@@ -1774,6 +1955,25 @@ class Protocol(ProtoCommand):
         )
 
     def validate(self, fix: bool = True):
+        """Check the protocol for common problems, logging a warning for each.
+
+        *LLM-written.*
+
+        Parameters
+        ----------
+        fix : bool, optional
+            If True (default), renumber stages whose numbers do not match
+            their positions in the protocol. If False, raise an error for
+            them instead.
+
+        Raises
+        ------
+        ValueError
+            If ``fix`` is False and a stage's number does not match its position.
+        """
+        if problem := runnable_protocol_name_problem(self.name):
+            log.warning(problem)
+
         for i, stage in enumerate(self.stages):
             if (stage.index is not None) and (stage.index != i + 1):
                 if fix:
@@ -1783,34 +1983,54 @@ class Protocol(ProtoCommand):
                         i + 1,
                         stage.index,
                     )
-                    stage.index = i + 1
+                    stage = attr.evolve(stage, index=i + 1)
+                    self.stages[i] = stage
                 else:
                     raise ValueError(
                         "Stage %s is at index %d of protocol, but has set index %d." % (stage, i + 1, stage.index)
                     )
 
-            if stage.label is not None:
-                m = re.match(r"STAGE_(\d+)", stage.label)
+            if stage._instrument_label is not None:
+                m = re.match(r"STAGE_(\d+)", stage._instrument_label)
                 if m and (int(m[1]) != i + 1):
                     if fix:
                         log.warning(
                             "Stage %s has label %s, which implies index %d, but is at index %d of protocol. Fixing.",
                             stage,
-                            stage.label,
+                            stage._instrument_label,
                             int(m[1]),
                             i + 1,
                         )
-                        stage.label = f"STAGE_{i + 1}"
+                        stage = attr.evolve(stage, instrument_label=f"STAGE_{i + 1}")
+                        self.stages[i] = stage
                     else:
                         raise ValueError(
                             "Stage %s has label %s, which implies index %d, but is at index %d of protocol."
-                            % (stage, stage.label, int(m[1]), i + 1)
+                            % (stage, stage._instrument_label, int(m[1]), i + 1)
                         )
+                if stage._instrument_label is not None and (
+                    label_problem := stage_label_problem(stage._instrument_label)
+                ):
+                    log.warning("Stage %d: %s.", i + 1, label_problem)
+
+            for j, step in enumerate(stage.steps):
+                if getattr(step, "repeat", 1) > 1 and step.collects:
+                    log.warning(
+                        "Stage %d step %d collects data and has repeat=%d.  The instrument runs a "
+                        "repeated step synchronously, so its hold will not overlap acquisition and "
+                        "it will take about twice as long as its %s.  Use %d separate steps instead.",
+                        i + 1,
+                        j + 1,
+                        step.repeat,
+                        _durformat(step.time),
+                        step.repeat,
+                    )
 
 
-for c in cast(
-    Sequence[Protocol],
-    [Ramp, Exposure, HACFILT, HoldAndCollect, Hold],
-):
-    for n in c._names:
-        scpi_commands._scpi_command_classes[n.upper()] = cast(SCPICommandLike, c)
+def _register_scpi_command_classes() -> None:
+    for c in (Ramp, Exposure, HACFILT, HoldAndCollect, Hold):
+        for n in c._names:
+            scpi_commands._scpi_command_classes[n.upper()] = cast(SCPICommandLike, c)
+
+
+_register_scpi_command_classes()

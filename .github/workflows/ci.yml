@@ -37,7 +37,9 @@ jobs:
           version: "0.9.17"
           enable-cache: true
       - name: Run Ruff
-        run: uvx ruff==0.14.14 check python/qslib
+        run: uvx ruff==0.15.1 check python/qslib tests
+      - name: Check Python formatting
+        run: uvx ruff==0.15.1 format --check python/qslib tests
 
   rust:
     name: Rust checks and tests
@@ -58,9 +60,40 @@ jobs:
         with:
           tool: just@1.45.0,cargo-llvm-cov@0.6.22
       - name: Check Rust formatting
-        run: cargo fmt --check
+        run: just fmt-rust-check
       - name: Run Clippy
         run: just clippy
+      - name: Validate deploy script
+        run: sh qs-monitor/tests/deploy.sh
+      - name: Validate publishable Rust packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo package --locked -p qslib-core
+          cargo package --locked --list -p qslib >/dev/null
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
+              )
+          )
+          packages = {package["name"]: package for package in metadata["packages"]}
+          qslib = packages["qslib"]
+          core = packages["qslib-core"]
+          requirement = next(
+              dependency["req"]
+              for dependency in qslib["dependencies"]
+              if dependency["name"] == "qslib-core"
+          )
+          expected = f"^{core['version']}"
+          assert qslib["version"] == core["version"], "qslib and qslib-core versions differ"
+          assert requirement == expected, (
+              f"qslib-core requirement {requirement!r} does not match {expected!r}"
+          )
+          PY
       - name: Run Rust tests with coverage
         run: just coverage-rust
       - name: Upload Rust coverage
@@ -75,6 +108,8 @@ jobs:
     name: Python checks and tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      QSLIB_REQUIRE_SERVER_BINARY: "1"
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +132,11 @@ jobs:
       - name: Set up Python environment
         run: |
           uv venv --python 3.13
-          uv sync --group dev --no-install-project
+          uv sync --locked --group dev --no-install-project
+      - name: Check Python formatting
+        run: just fmt-python-check
+      - name: Type-check HTTP client
+        run: just typecheck-http
       - name: Run Python tests with Python and Rust coverage
         run: just coverage-python-full
       - name: Upload Python and extension coverage

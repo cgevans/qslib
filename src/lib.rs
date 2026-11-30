@@ -1,17 +1,21 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+// The SCPI protocol/connection layer lives in the `qslib-core` crate (no
+// Polars/pyo3/TLS by default). Re-export its modules so existing `crate::com`,
+// `crate::parser`, etc. paths continue to resolve unchanged.
+pub use qslib_core::{com, commands, message_receiver, parser, server_api};
+
 pub mod calibration;
-pub mod com;
-pub mod commands;
+pub mod com_ext;
 pub mod data;
 pub mod eds;
 pub mod experiment_xml;
 pub mod message_log;
-pub mod message_receiver;
-pub mod parser;
 pub mod plate_setup;
 pub mod protocol;
 pub mod quant;
+pub mod server_client;
+pub mod server_deployment;
 pub mod tiff;
 
 #[cfg(test)]
@@ -22,6 +26,9 @@ mod test_utils;
 pub mod python;
 
 #[cfg(feature = "python")]
+mod python_server;
+
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 #[pymodule(name = "_qslib")]
@@ -30,6 +37,12 @@ mod qslib {
 
     #[pymodule_export]
     use crate::python::PyQSConnection;
+
+    #[pymodule_export]
+    use crate::python_server::PyServerClientCore;
+
+    #[pymodule_export]
+    use crate::python_server::PyServerEvents;
 
     #[pymodule_export]
     use crate::python::PyProtocol;
@@ -68,6 +81,12 @@ mod qslib {
     use crate::python::CommandResponseError;
 
     #[pymodule_export]
+    use crate::python::ServerDeploymentError;
+
+    #[pymodule_export]
+    use crate::python::PyServerDeployment;
+
+    #[pymodule_export]
     use crate::message_log::TemperatureLog;
 
     #[pymodule_export]
@@ -98,6 +117,9 @@ mod qslib {
     use crate::commands::MachineStatus;
 
     #[pymodule_export]
+    use crate::commands::ErrorLogEntry;
+
+    #[pymodule_export]
     use crate::commands::StatusLedColor;
 
     #[pymodule_export]
@@ -117,6 +139,12 @@ mod qslib {
 
     #[pymodule_export]
     use crate::parser::py_quote_string_if_needed;
+
+    #[pymodule_export]
+    use qslib_core::protocol_validation::runnable_protocol_name_problem;
+
+    #[pymodule_export]
+    use qslib_core::protocol_validation::stage_label_problem;
 
     // Calibration types
     #[pymodule_export]
@@ -178,50 +206,37 @@ mod qslib {
     #[pymodule_export]
     use crate::data::py_parse_filterdata_v2_json;
 
-    // #[pymodule_export]
-    // use crate::message_log::RunState;
+    fn parse_error<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> PyErr {
+        move |e| pyo3::exceptions::PyValueError::new_err(format!("Failed to parse {what}: {e}"))
+    }
 
     /// Parse a string into an ArgMap
     #[pyfunction]
     fn parse_argmap(input: String) -> PyResult<crate::parser::ArgMap> {
-        use crate::parser::parse_options;
-        parse_options(&mut input.as_bytes()).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Failed to parse ArgMap: {}", e))
-        })
+        parse_argmap_bytes(input.as_bytes())
     }
 
     /// Parse bytes into an ArgMap
     #[pyfunction]
-    fn parse_argmap_bytes(input: &[u8]) -> PyResult<crate::parser::ArgMap> {
-        use crate::parser::parse_options;
-        parse_options(&mut &input[..]).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Failed to parse ArgMap: {}", e))
-        })
+    fn parse_argmap_bytes(mut input: &[u8]) -> PyResult<crate::parser::ArgMap> {
+        crate::parser::parse_options(&mut input).map_err(parse_error("ArgMap"))
     }
 
     /// Parse a string into an OkResponse (options dict + positional args list)
     #[pyfunction]
     fn parse_arglist(input: String) -> PyResult<crate::parser::OkResponse> {
-        crate::parser::OkResponse::try_from(input).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Failed to parse arglist: {}", e))
-        })
+        crate::parser::OkResponse::try_from(input).map_err(parse_error("arglist"))
     }
 
     /// Parse a string into a Value
     #[pyfunction]
     fn parse_value(input: String) -> PyResult<crate::parser::Value> {
-        use crate::parser::Value;
-        Value::parse(&mut input.as_bytes()).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Failed to parse Value: {}", e))
-        })
+        parse_value_bytes(input.as_bytes())
     }
 
     /// Parse bytes into a Value
     #[pyfunction]
-    fn parse_value_bytes(input: &[u8]) -> PyResult<crate::parser::Value> {
-        use crate::parser::Value;
-        Value::parse(&mut &input[..]).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Failed to parse Value: {}", e))
-        })
+    fn parse_value_bytes(mut input: &[u8]) -> PyResult<crate::parser::Value> {
+        crate::parser::Value::parse(&mut input).map_err(parse_error("Value"))
     }
 }

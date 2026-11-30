@@ -28,6 +28,30 @@ These are often compatible with AB's software.
 .. note::
    Protocol equality comparison excludes the protocol name.
 
+.. _protocol-names:
+
+Protocol names
+""""""""""""""
+
+*LLM-written (Claude Opus 5.5)*
+
+The instrument stores each protocol in a variable named after it, and reads
+number-like and boolean-like run arguments as numbers and booleans.  A protocol
+that is to be run must therefore have a name that:
+
+- contains only ASCII letters, digits, ``_`` and ``-``;
+- does not start with ``-``;
+- is at most 128 bytes long in UTF-8;
+- is not a number, other than a plain whole number such as ``123`` (so not
+  ``0123``, ``1e5``, ``inf`` or ``nan``); and
+- is not ``true``, ``false``, ``yes``, ``no``, ``on`` or ``off``, in any case.
+
+:meth:`Machine.define_protocol` and :meth:`Experiment.run` raise
+:class:`ValueError` for other names, and qslib-server applies the same check.
+Protocols with such names can still be created, saved and loaded, and
+:meth:`Protocol.validate` warns about them.
+:func:`qslib.protocol.check_runnable_protocol_name` applies the check on its own.
+
 There are also some convenience commands to construct often-used stages:
 
 .. autosummary::
@@ -57,10 +81,23 @@ Once created, there are several useful methods:
    Protocol.info
    Protocol.plot_protocol
    Protocol.dataframe
+   Protocol.estimate_timeline
    Protocol.all_times
    Protocol.all_filters
    Protocol.check_compatible
    Protocol.copy
+
+``Protocol.dataframe`` is a legacy nominal view that assumes a fixed
+1.6 °C/s ramp.  It is useful for plotting the programmed protocol, but it is
+not an instrument runtime estimate.  For runtime prediction, create a
+:class:`~qslib.timing.TimingProfile` and use :meth:`Protocol.estimate_timeline`; its
+:class:`~qslib.timing.ProtocolTimeline` keeps thermal steps and optical acquisitions in
+separate DataFrames.
+
+.. autosummary::
+   TimingProfile
+   OpticsTiming
+   ProtocolTimeline
 
 Plates
 ^^^^^^
@@ -81,6 +118,10 @@ Loading
    Experiment.from_file
    Experiment.from_machine
    Experiment.from_running
+   Experiment.from_uncollected
+   Experiment.from_machine_storage
+   Experiment.latest_from_machine
+   Experiment.sync_from_machine
 
 Saving
 ^^^^^^
@@ -112,7 +153,8 @@ Data
 ^^^^
 
 .. autosummary::
-   Experiment.welldata
+   Experiment.filter_data
+   Experiment.filter_data_polars
    Experiment.temperatures
 
 Plotting
@@ -121,6 +163,7 @@ Plotting
 .. autosummary::
    Experiment.plot_anneal_melt
    Experiment.plot_over_time
+   Experiment.plot_over_time_altair
    Experiment.plot_protocol
    Experiment.plot_temperatures
 
@@ -140,6 +183,7 @@ Running and controlling experiments
 .. autosummary::
    Experiment.run
    Experiment.change_protocol
+   Experiment.change_plate_setup
    Experiment.pause_now
    Experiment.resume
    Experiment.stop

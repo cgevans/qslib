@@ -12,6 +12,7 @@ import click
 from click_aliases import ClickAliasedGroup
 
 from qslib.common import Experiment, Machine
+from qslib.experiment import format_error_log
 from qslib.scpi_commands import (
     AccessLevel,
     AccessLevelExceeded,
@@ -185,7 +186,9 @@ def machine_power(machine: str, state: str) -> None:
         m.machine_status()
         mn = m.run_command("SYST:SETT:NICK?")
 
-        if rs.state != "Idle":
+        if rs.state == "Error":
+            raise click.UsageError(f"Machine {mn} is in the Error state, not changing power state.")
+        elif rs.state != "Idle":
             raise click.UsageError(f"Machine {mn} is currently running {rs.name}, not changing power state during run.")
         else:
             with m.at_access("Controller"):
@@ -205,6 +208,13 @@ def machine_status(machine: str) -> None:
     rs = m.run_status()
     ms = m.machine_status()
     mn = m.run_command("SYST:SETT:NICK?")
+    errors: list | None = None
+    error_log_problem = None
+    if rs.state == "Error":
+        try:
+            errors = [entry for entry in m.errors(limit=None) if entry.fatal][-10:]
+        except Exception as e:
+            error_log_problem = str(e)
     m.disconnect()
 
     drawer = ms.drawer
@@ -258,11 +268,23 @@ def machine_status(machine: str) -> None:
     else:
         click.echo("Zone temperatures are uncontrolled.")
 
-    if rs.state != "Idle":
+    if rs.state != "Idle" and rs.name != "-":
         click.echo(
             f"Run {rs.name}. Stage {rs.stage_name} ({rs.stage}/{rs.num_stages}), "
             f"cycle {rs.cycle}/{rs.num_cycles}, and step {rs.step}."
         )
+
+    if rs.state == "Error":
+        click.echo(
+            "qslib will not start runs until the Error state is cleared, normally by restarting the InstrumentServer."
+        )
+        if errors:
+            click.echo("Fatal errors since the InstrumentServer started:")
+            click.echo(format_error_log(errors))
+        elif error_log_problem is not None:
+            click.echo(f"The error log could not be read: {error_log_problem}")
+        else:
+            click.echo("The error log has no fatal errors.")
 
     del m
 
@@ -282,8 +304,8 @@ def machine_status(machine: str) -> None:
 def list_stored(machine_path: tuple[str, ...], verbose: bool, sort: str, reverse: bool, created: bool) -> None:
     """List experiments stored on a machine.
 
-    MACHINE_PATH can be either just a machine name/address, or machine:pattern where
-    pattern is used to filter results using shell-style wildcards (*, ?, etc)."""
+    MACHINE_PATH can be either a machine name/address or ``machine:pattern``.
+    Patterns accept shell-style ``*`` and ``?`` wildcards."""
 
     for mp in machine_path:
         if mp.startswith("["):
@@ -344,10 +366,17 @@ def list_stored(machine_path: tuple[str, ...], verbose: bool, sort: str, reverse
 @click.argument("machine")
 @click.argument("experiment")
 @click.option("-o", "--output", type=click.Path())
+@click.option(
+    "--images/--no-images",
+    default=None,
+    help="Include or leave out acquisition images (TIFFs).  By default, they are"
+    " included from storage and left out of running or uncollected runs.",
+)
 def copy(
     machine: str,
     experiment: str,
     output: str | None,
+    images: bool | None,
 ) -> None:
     """Copy experiment from machine storage."""
     m = Machine(
@@ -359,7 +388,7 @@ def copy(
         output = experiment
 
     with m:
-        exp = Experiment.from_machine(m, experiment)
+        exp = Experiment.from_machine(m, experiment, include_images=images)
         exp.save_file(output, update_files=False)
 
 
@@ -550,15 +579,9 @@ def error_ssh(m: Machine, p: OutP):
 
 
 def restart_is(m: Machine, p: OutP):
-    p.out("Restarting zygote on machine: ")
-    with m:
-        with m.at_access(AccessLevel.Controller):
-            try:
-                m.restart_system()
-            except ConnectionError:
-                p.good("succeeded.")
-            else:
-                p.good("command succeeded.")
+    p.out("Restarting InstrumentServer and the Android interface: ")
+    m.restart_system()
+    p.good("command sent.")
     p.out("Waiting 30 seconds for restart: ")
     time.sleep(30)
     p.good("done.")

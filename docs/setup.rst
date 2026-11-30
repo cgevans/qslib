@@ -8,10 +8,17 @@ Setup
 Access
 ------
 
-The QuantStudio machine communicates in two ways, depending on firmware version:
+*LLM-written (Claude Opus 5.5 and an unknown model)*
 
-- Firmware version 1.3.1 and earlier: unencrypted, via a SCPI interface on port 7000.
-- Firmware version 1.3.2 and later: encrypted, via a SCPI interface on port 7443, but using a self-signed certificate and SSLv3.
+QuantStudio 3 and 5 firmware before 1.3.4 normally exposes plaintext SCPI on
+port 7000. Firmware 1.3.4 and later exposes its network SCPI service through
+legacy TLS on port 7443. InstrumentServer still listens on port 7000 inside
+the machine.
+
+``Machine`` defaults to port 7443 with TLS and does not probe a second port.
+For older firmware or a plaintext tunnel, pass ``port=7000, ssl=False``.
+
+The QuantStudio 6 Pro uses a more modern TLS connection on 7443.
 
 The machine has a password authentication mechanism.  However, it is extremely insecure, and should not be relied on for security (see :ref:`access-and-security`).  Each password has an associated access level, which determines what functions can be accessed.  There are five access levels: Guest, Observer, Controller, Administrator, and Full.  While QSLib supports all of these, only two are usually useful:
 
@@ -72,7 +79,7 @@ the server certificate, you can also specify ``server_ca_file``.
 .. code:: python
 
    from qslib import Machine
-   m = Machine('qpcr1.example.com',
+   m = Machine('qpcr.example.com',
                client_certificate_path='client.pem',
                server_ca_file='ca.pem')
    print(m.machine_status())
@@ -106,12 +113,12 @@ Nevertheless, **I strongly recommend that the machines not be accessible on publ
 
 In our setup, we have machines directly connected to a dedicated ethernet interface on controlling laptops, with no direct internet connection, outbound or inbound, from the machine.  The laptops are connected to a VPN, and forward connections from the VPN to port 7000 on the machine.  This setup allows QSLib access via VPN and AB software access from the laptop.
 
-.. [#otherport] The machine also listens on port 2323, where it has a simple console interface designed for manual use.
 .. [#security] It is possible that the machine could be security-hardened with some modifications, and I would be happy to discuss this.
 
 .. glossary::
 
     Observer
         Read-only access level.
+
     Controller
         Access level allowing control of the machine, but not administrative functions.

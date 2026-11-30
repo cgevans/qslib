@@ -23,6 +23,7 @@ import polars as pl
 if TYPE_CHECKING:
     import pandas as pd
 
+#: The data a scoped processor uses, either ``"all"`` or ``"limited"``.
 ScopeType = Literal["all", "limited"]
 
 # Type alias for DataFrame inputs
@@ -53,12 +54,10 @@ class Processor(metaclass=ABCMeta):
     scope: ClassVar[ScopeType] = "limited"
 
     @overload
-    def process(self, data: pl.LazyFrame) -> pl.LazyFrame:
-        ...
+    def process(self, data: pl.LazyFrame) -> pl.LazyFrame: ...
 
     @overload
-    def process(self, data: pl.DataFrame) -> pl.DataFrame:
-        ...
+    def process(self, data: pl.DataFrame) -> pl.DataFrame: ...
 
     def process(self, data: DataFrameType) -> DataFrameType:
         """
@@ -71,7 +70,7 @@ class Processor(metaclass=ABCMeta):
 
         Returns
         -------
-        Same type as input
+        pl.LazyFrame, pl.DataFrame, or pd.DataFrame
             The processed data.
         """
         if _is_polars(data):
@@ -92,8 +91,8 @@ class Processor(metaclass=ABCMeta):
         ----------
         data : pd.DataFrame
             The fluorescence data to process.
-        scope : "all" or "limited"
-            - "all": the entire welldata array.
+        scope : {"all", "limited"}
+            - "all": the entire filter_data table.
             - "limited": all time points, but limited to the filter sets and samples
               being plotted.
 
@@ -182,10 +181,7 @@ def match_expr_single(
 def _smooth_pandas_per_filter_set(
     data: "pd.DataFrame", smooth: "Callable[[pd.DataFrame], pd.DataFrame]"
 ) -> "pd.DataFrame":
-    """Apply `smooth` to the fluorescence columns of welldata, within each filter set.
-
-    (Docstring LLM-generated.)
-    """
+    """Smooth fluorescence columns independently for each filter set."""
     smoothed = data.copy()
     fluorescence = data.loc[:, (slice(None), "fl")]
     smoothed.loc[:, (slice(None), "fl")] = fluorescence.groupby(level="filter_set", group_keys=False).apply(smooth)
@@ -226,16 +222,30 @@ class NormToMeanPerWell(Processor):
     A Processor that divides the fluorescence reading for each (filterset, well) pair
     by the mean value of that pair within a particular selection of data.
 
+    *Partly LLM-written.*
+
     The easiest way to use this is to give a particular stage (all data in that
     stage will be used), or a stage and set of cycles (those cycles in that stage
-    will be used).  For example:
+    will be used). For example:
 
-    - To normalize to the mean stage 8 values, use `NormToMeanPerWell(stage=8)`.
+    - To normalize to the mean stage 8 values, use ``NormToMeanPerWell(stage=8)``.
     - To normalize to the first 5 cycles of stage 2, use
-        NormToMeanPerWell(stage=2, cycle=range(1, 6)).
+      ``NormToMeanPerWell(stage=2, cycle=range(1, 6))``.
 
-    For Polars, use `expr` for custom filter expressions.
-    For Pandas, use `selection` for arbitrary indexing.
+    For Polars, use ``expr`` for custom filter expressions.
+    For Pandas, use ``selection`` for arbitrary indexing.
+
+    Parameters
+    ----------
+    stage, step, cycle, point : int, sequence of int, or range, optional
+        The stages, steps, cycles and points to take the mean over, numbered
+        from 1. Any that are not given are not restricted.
+    expr : pl.Expr, optional
+        A Polars expression that further restricts the readings to take the
+        mean over, such as ``pl.col("sample_temperature") > 60``.
+    selection : tuple, optional
+        For Pandas data, a ``(stage, cycle, step, point)`` index selection to
+        use in place of the arguments above.
     """
 
     # Polars selection (filter expression)
@@ -293,7 +303,7 @@ class NormToMaxPerWell(Processor):
     A Processor that divides the fluorescence reading for each (filterset, well) pair
     by the max value of that pair within a particular selection of data.
 
-    See NormToMeanPerWell for usage examples.
+    This takes the same arguments as :class:`NormToMeanPerWell`; see it for usage examples.
     """
 
     _polars_selection: pl.Expr | None
@@ -347,7 +357,7 @@ class SubtractByMeanPerWell(Processor):
     A Processor that subtracts the fluorescence reading for each (filterset, well) pair
     by the mean value of that pair within a particular selection of data.
 
-    See NormToMeanPerWell for usage examples.
+    This takes the same arguments as :class:`NormToMeanPerWell`; see it for usage examples.
     """
 
     _polars_selection: pl.Expr | None
@@ -399,6 +409,28 @@ class SubtractByMeanPerWell(Processor):
 class SmoothWindowMean(Processor):
     """
     A Processor that smooths fluorescence readings using a rolling window mean.
+
+    *Partly LLM-written.*
+
+    Each well and filter set is smoothed separately.
+
+    Parameters
+    ----------
+    window : int
+        The number of consecutive readings to average.
+    min_periods : int, optional
+        The fewest readings a window may have and still give a value. By
+        default this is ``window``, so the first ``window - 1`` readings have
+        no smoothed value.
+    center : bool, optional
+        If True, center each window on its reading. By default, the window
+        ends at its reading.
+    win_type, closed : str, optional
+        For Pandas data, passed to :meth:`pandas.DataFrame.rolling`.
+
+    Examples
+    --------
+    >>> exp.plot_over_time(process=SmoothWindowMean(5))
     """
 
     window: int
@@ -442,6 +474,35 @@ class SmoothEMWMean(Processor):
     """
     A Processor that smooths fluorescence readings using an exponentially weighted
     moving average (EWMA).
+
+    *Partly LLM-written.*
+
+    Each well and filter set is smoothed separately. The arguments are those
+    of :meth:`pandas.DataFrame.ewm`, with the amount of smoothing given by one
+    of ``com``, ``span``, ``halflife`` and ``alpha``.
+
+    Parameters
+    ----------
+    com : float, optional
+        The center of mass of the weights, in readings.
+    span : float, optional
+        The span of the weights, in readings.
+    halflife : float, optional
+        The number of readings over which a reading's weight halves.
+    alpha : float, optional
+        The weight of the newest reading, between 0 and 1.
+    min_periods : int, optional
+        The fewest readings needed to give a value. The default is 0.
+    adjust : bool, optional
+        Whether to correct for the shorter history of the earliest readings.
+        The default is True.
+    ignore_na : bool, optional
+        Whether to skip missing readings when assigning weights. The default
+        is False.
+
+    Examples
+    --------
+    >>> exp.plot_over_time(process=SmoothEMWMean(span=5))
     """
 
     com: float | None = None
@@ -499,19 +560,42 @@ def polars_process(
     """
     Apply processors to Polars data.
 
+    *Partly LLM-written.*
+
     Parameters
     ----------
     data : pl.LazyFrame
-        The fluorescence data.
-    processors : Processor, list of Processors, or pl.Expr
-        The processor(s) to apply.
+        The fluorescence data, with the columns of
+        :attr:`~qslib.experiment.Experiment.filter_data_polars`.
+    processors : Processor, list of Processor, or pl.Expr
+        The processor(s) to apply, in order.
     ylabel : str, optional
         If provided, return (data, updated_ylabel) tuple.
 
     Returns
     -------
-    pl.LazyFrame or (pl.LazyFrame, str)
-        Processed data, optionally with updated ylabel.
+    pl.LazyFrame or tuple
+        The data with the processed values in a new ``processed_fluorescence``
+        column, optionally with updated ylabel.
+
+    Examples
+    --------
+    Normalize to the reading from stage 1, then smooth across two readings:
+
+    >>> import polars as pl
+    >>> from qslib.processors import NormToMeanPerWell, SmoothWindowMean, polars_process
+    >>> data = pl.LazyFrame({
+    ...     "well": ["A1", "A1"],
+    ...     "filter_set": ["x1-m1", "x1-m1"],
+    ...     "stage": [1, 2],
+    ...     "fluorescence": [10.0, 30.0],
+    ... })
+    >>> processors = [NormToMeanPerWell(stage=1), SmoothWindowMean(2, min_periods=1)]
+    >>> result, label = polars_process(data, processors, ylabel="fluorescence")
+    >>> result.collect()["processed_fluorescence"].to_list()
+    [1.0, 2.0]
+    >>> label
+    'fluorescence (norm. to mean, window mean 2)'
     """
     data = data.with_columns(pl.col("fluorescence").alias("processed_fluorescence"))
     if not isinstance(processors, Sequence):
@@ -541,17 +625,18 @@ def pandas_process(
     Parameters
     ----------
     data : pd.DataFrame
-        The fluorescence data.
-    processors : Processor or list of Processors
-        The processor(s) to apply.
-    scope : "all" or "limited"
+        The fluorescence data, in the form of
+        :attr:`~qslib.experiment.Experiment.filter_data`.
+    processors : Processor or list of Processor
+        The processor(s) to apply, in order.
+    scope : {"all", "limited"}
         The scope for process_scoped.
     ylabel : str, optional
         If provided, return (data, updated_ylabel) tuple.
 
     Returns
     -------
-    pd.DataFrame or (pd.DataFrame, str)
+    pd.DataFrame or tuple
         Processed data, optionally with updated ylabel.
     """
     if not isinstance(processors, Sequence):
@@ -605,10 +690,17 @@ def norm_zero_to_one_per_well(zero_filter: FilterDict, one_filter: FilterDict) -
     """
     Create a Polars expression that normalizes fluorescence to a 0-1 range.
 
+    *Partly LLM-written.*
+
+    For each well and filter set, the mean fluorescence of the "zero" readings
+    becomes 0, and that of the "one" readings becomes 1.
+
     Parameters
     ----------
     zero_filter : FilterDict
-        Filter for data points to use as the "zero" baseline.
+        Filter for data points to use as the "zero" baseline: a dictionary
+        with any of the keys ``stage``, ``cycle``, ``step``, ``point`` and
+        ``expr``, such as ``{"stage": 1}``.
     one_filter : FilterDict
         Filter for data points to use as the "one" level.
 
@@ -616,6 +708,13 @@ def norm_zero_to_one_per_well(zero_filter: FilterDict, one_filter: FilterDict) -
     -------
     pl.Expr
         Expression that computes normalized fluorescence.
+
+    Examples
+    --------
+    Normalize so that stage 1 is 0 and stage 3 is 1:
+
+    >>> norm = norm_zero_to_one_per_well({"stage": 1}, {"stage": 3})
+    >>> exp.plot_over_time(process=norm.alias("processed_fluorescence"))
     """
     norm_fl_a = pl.col("fluorescence") - pl.col("fluorescence").filter(match_expr(**zero_filter)).mean().over(
         "well", "filter_set"

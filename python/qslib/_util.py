@@ -111,6 +111,19 @@ def _pp_seqsliceint(sss: Sequence[int] | slice | int) -> str:
     raise TypeError
 
 
+#: Folder of acquisition images (TIFFs) within an experiment directory.
+ACQUISITION_IMAGE_DIR = "apldbio/sds/images"
+
+
+def in_folder(relative: str, folder: str) -> bool:
+    """Test whether a slash-separated path names the folder or lies within it.
+
+    *LLM-written.*
+    """
+    relative, folder = relative.strip("/"), folder.strip("/")
+    return relative == folder or relative.startswith(folder + "/")
+
+
 __all__ = (
     "_find_or_create",
     "_set_or_create",

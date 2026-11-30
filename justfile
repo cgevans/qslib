@@ -6,48 +6,80 @@ build:
 
 # Build the HTML documentation
 docs:
-    uv sync --group dev --group docs --no-install-project
+    uv sync --locked --group dev --group docs --no-install-project
     uv run maturin develop --uv
-    uv run sphinx-build -b html docs docs/_build/html
+    uv run sphinx-build -W --keep-going -b html docs docs/_build/html
 
 # Run all tests (Rust + Python)
 test: build test-rust test-python
 
 # Run Rust tests only
 test-rust:
-    cargo test
+    cargo test --locked --workspace
 
 # Run Python tests only (assumes already built)
 test-python:
     uv run pytest
 
 # Run all coverage recipes
-coverage: coverage-rust coverage-rust-from-python coverage-python
+coverage: coverage-rust coverage-python-full
 
 # Lint Rust code
 clippy:
-    cargo clippy
+    cargo clippy --locked --workspace --all-targets
+
+# Lint the root crate with the Python bindings enabled
+clippy-python:
+    cargo clippy --locked --all-targets --features python
 
 # Lint Python code
 ruff:
-    uvx ruff check python/qslib
+    uv run --no-sync ruff check python/qslib tests
 
 # Lint all code
-lint: clippy ruff
+lint: clippy clippy-python ruff
 
 # Format all code
 fmt:
-    cargo fmt
-    uv run ruff format
+    cargo fmt --all
+    uv run --no-sync ruff format
 
 # Check formatting without modifying
-fmt-check:
-    cargo fmt --check
-    uv run ruff format --check
+fmt-check: fmt-rust-check fmt-python-check
+
+# Check Rust formatting without requiring the Python toolchain
+fmt-rust-check:
+    cargo fmt --all --check
+
+# Check Python formatting without building the local extension
+fmt-python-check:
+    uv run --no-sync ruff format --check python/qslib tests
 
 # Run mypy type checking
 typecheck:
-    uv run mypy --pretty --show-error-context --ignore-missing-imports python
+    uv run --no-sync mypy --pretty --show-error-context --ignore-missing-imports python
+
+# Type-check the HTTP client files used by CI
+typecheck-http:
+    uv run --no-sync mypy --pretty --show-error-context --ignore-missing-imports --follow-imports=skip \
+        python/qslib/server.py python/qslib/machine.py
+
+# Check that the Rust crates can be packaged and that qslib and qslib-core have matching versions
+package-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo package --locked -p qslib-core
+    cargo package --locked --list -p qslib >/dev/null
+    cargo metadata --locked --no-deps --format-version 1 | uv run --no-project python -c '
+    import json, sys
+    packages = {package["name"]: package for package in json.load(sys.stdin)["packages"]}
+    qslib = packages["qslib"]
+    core = packages["qslib-core"]
+    requirement = next(d["req"] for d in qslib["dependencies"] if d["name"] == "qslib-core")
+    expected = "^" + core["version"]
+    assert qslib["version"] == core["version"], "qslib and qslib-core versions differ"
+    assert requirement == expected, f"qslib-core requirement {requirement!r} does not match {expected!r}"
+    '
 
 # Run lint, format check, and tests
 check: lint fmt-check test
@@ -60,29 +92,14 @@ bench:
 coverage-rust:
     #!/usr/bin/env bash
     set -euo pipefail
+    # rustc wrappers reject LLVM coverage's incremental builds.
+    export RUSTC_WRAPPER=
     source <(cargo llvm-cov show-env --export-prefix --no-cfg-coverage)
     export CARGO_TARGET_DIR=$CARGO_LLVM_COV_TARGET_DIR
     export CARGO_INCREMENTAL=1
     cargo llvm-cov clean --workspace
-    cargo test
-    cargo llvm-cov --no-run --lcov --output-path coverage-rust.lcov
-
-# Rust coverage from Python tests (builds instrumented .so)
-coverage-rust-from-python:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source <(cargo llvm-cov show-env --export-prefix --no-cfg-coverage)
-    export CARGO_TARGET_DIR=$CARGO_LLVM_COV_TARGET_DIR
-    export CARGO_INCREMENTAL=1
-    cargo llvm-cov clean --workspace
-    if [ -f .venv/bin/activate ]; then
-        source .venv/bin/activate
-    else
-        source .venv/Scripts/activate
-    fi
-    maturin develop --uv --profile dev
-    pytest -k 'not test_real' --no-cov -x
-    cargo llvm-cov report --lcov --output-path coverage-rust-from-python.lcov
+    cargo test --locked --workspace
+    cargo llvm-cov report --lcov --output-path coverage-rust.lcov
 
 # Python coverage via pytest-cov (no Rust instrumentation)
 coverage-python:
@@ -102,6 +119,7 @@ coverage-python-full:
         source .venv/Scripts/activate
     fi
     maturin develop --uv --profile dev
+    cargo build -p qslib-server
     pytest --cov qslib --cov-report term-missing --cov-report xml:coverage-python.xml
     cargo llvm-cov report --lcov --output-path coverage-rust-from-python.lcov
 
@@ -116,19 +134,8 @@ cov-rust-integration:
     cargo test --test real_integration -- --ignored
     cargo llvm-cov --no-run --lcov --output-path coverage-integration.lcov
 
-# Test Python against pre-built wheels (used in CI after venv setup)
-ci-test-python:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -f .venv/bin/activate ]; then
-        source .venv/bin/activate
-    else
-        source .venv/Scripts/activate
-    fi
-    pytest -k 'not test_real' --cov qslib --cov-report xml --cov-report term
-
 # Merge Rust lcov reports and generate HTML for local browsing
-coverage-html: coverage-rust coverage-rust-from-python
+coverage-html: coverage-rust coverage-python-full
     #!/usr/bin/env bash
     set -euo pipefail
     lcov -a coverage-rust.lcov -a coverage-rust-from-python.lcov -o coverage-rust-combined.lcov

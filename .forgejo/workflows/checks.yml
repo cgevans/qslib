@@ -1,0 +1,245 @@
+name: Checks
+
+on:
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - CHANGELOG.md
+      - README.md
+  push:
+    branches:
+      - dev
+    paths-ignore:
+      - "docs/**"
+      - CHANGELOG.md
+      - README.md
+  workflow_dispatch:
+
+# Pushes to dev each get their own group, so that every merge is tested and
+# can save the dependency caches.
+concurrency:
+  group: checks-${{ forge.event_name == 'push' && forge.sha || forge.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust checks and tests
+    runs-on: docker
+    container:
+      image: git.costi.net/constantine-instruments/rust-ci@sha256:548a65ae8f452dbb41e58ff692cce046b7999592469458247753a2ebdc51d4b7
+      # rust-1.100.0-node26-trixie-r1
+      credentials:
+        username: ${{ secrets.SIMULATOR_REGISTRY_USER }}
+        password: ${{ secrets.SIMULATOR_REGISTRY_TOKEN }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CACHE_PATHS: |
+        /usr/local/cargo/registry/index
+        /usr/local/cargo/registry/cache
+        /usr/local/cargo/git/db
+        target
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          lfs: true
+      - name: Verify toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          expect_version() {
+            expected="$1"
+            shift
+            actual="$("$@")"
+            printf '%s\n' "$actual"
+            test "$actual" = "$expected"
+          }
+
+          expect_version 'v26.13.1' node --version
+          expect_version 'rustc 1.100.0 (0ef1bc386 2026-11-09)' rustc --version
+          expect_version 'cargo 1.100.0 (3acc79c0c 2026-11-05)' cargo --version
+          expect_version 'rustfmt 1.11.0-stable (0ef1bc3860 2026-11-09)' rustfmt --version
+          expect_version 'clippy 0.1.100 (0ef1bc3860 2026-11-09)' cargo clippy --version
+          expect_version 'just 1.59.0' just --version
+          echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust dependencies
+        id: cache
+        uses: https://code.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CACHE_PATHS }}
+          key: rust-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-${{ steps.toolchain.outputs.hash }}-
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Test the qs-monitor deployment script
+        run: sh qs-monitor/tests/deploy.sh
+      - name: Run Clippy
+        run: just clippy
+      - name: Run Clippy with Python bindings
+        run: just clippy-python
+      - name: Validate publishable Rust packages
+        run: just package-check
+      - name: Run Rust tests
+        env:
+          QSLIB_REQUIRE_TIFF_EDS: "1"
+        run: cargo test --locked --workspace
+      - name: Run qslib-core tests without TLS
+        run: cargo test --locked -p qslib-core
+      - name: Remove workspace build output before saving
+        if: forge.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clean -p qslib -p qslib-core -p qslib-server -p qs-monitor
+          rm -rf target/package
+      - name: Save Rust dependencies
+        if: forge.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: https://code.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CACHE_PATHS }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  python:
+    name: Python checks and tests${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ""
+            polars: ""
+          # The oldest Polars allowed by pyproject.toml.
+          - label: " (Polars 1.21)"
+            polars: "1.21.*"
+    runs-on: docker
+    container:
+      image: git.costi.net/constantine-instruments/rust-ci@sha256:548a65ae8f452dbb41e58ff692cce046b7999592469458247753a2ebdc51d4b7
+      # rust-1.100.0-node26-trixie-r1
+      credentials:
+        username: ${{ secrets.SIMULATOR_REGISTRY_USER }}
+        password: ${{ secrets.SIMULATOR_REGISTRY_TOKEN }}
+    timeout-minutes: 60
+    env:
+      QSLIB_REQUIRE_SERVER_BINARY: "1"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Find Rust version and cache folders
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          {
+            echo "paths<<EOF"
+            echo "$cargo_home/registry/index"
+            echo "$cargo_home/registry/cache"
+            echo "$cargo_home/git/db"
+            uv cache dir
+            echo target
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore dependencies
+        id: cache
+        uses: https://code.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.toolchain.outputs.paths }}
+          key: python-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'uv.lock') }}
+          restore-keys: python-${{ steps.toolchain.outputs.hash }}-
+      - name: Install Python dependencies
+        run: |
+          uv venv --python 3.13
+          uv sync --locked --group dev --no-install-project
+      - name: Run Ruff
+        if: matrix.polars == ''
+        run: just ruff
+      - name: Check Python formatting
+        if: matrix.polars == ''
+        run: just fmt-python-check
+      - name: Type-check the HTTP client
+        if: matrix.polars == ''
+        run: just typecheck-http
+      - name: Build the Python extension
+        run: uv run --no-sync maturin develop --uv
+      - name: Install the oldest supported Polars
+        if: matrix.polars != ''
+        run: uv pip install "polars==${{ matrix.polars }}"
+      - name: Build qslib-server for HTTP tests
+        run: cargo build --locked -p qslib-server
+      - name: Run Python tests
+        run: uv run --no-sync pytest
+      - name: Remove workspace build output before saving
+        if: forge.event_name == 'push' && matrix.polars == '' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clean -p qslib -p qslib-core -p qslib-server
+          uv cache prune --ci
+      - name: Save dependencies
+        if: forge.event_name == 'push' && matrix.polars == '' && steps.cache.outputs.cache-hit != 'true'
+        uses: https://code.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.toolchain.outputs.paths }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  windows:
+    name: Python file transfer tests on Windows
+    runs-on: windows
+    timeout-minutes: 60
+    env:
+      GIT_LFS_SKIP_SMUDGE: "1"
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust, uv and Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-Checked($url, $sha256, $out) {
+            Invoke-WebRequest -Uri $url -OutFile $out
+            if ((Get-FileHash -Algorithm SHA256 $out).Hash -ne $sha256) { throw "Checksum mismatch for $url" }
+          }
+          $cacheRoot = Join-Path $env:USERPROFILE ".qslib-cache"
+          $cargoHome = Join-Path $cacheRoot "cargo"
+          $targetDir = Join-Path $cacheRoot "cargo-target-tests"
+          $tools = Join-Path $env:GITHUB_WORKSPACE ".ci-tools"
+          New-Item -ItemType Directory -Force -Path $cargoHome, $targetDir, $tools | Out-Null
+          "CARGO_HOME=$cargoHome" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $env:CARGO_HOME = $cargoHome
+
+          $rustup = Join-Path $tools "rustup-init.exe"
+          Invoke-WebRequest -Uri "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe" -OutFile $rustup
+          & $rustup --default-toolchain 1.100.0 --profile minimal --no-modify-path -y
+          if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
+          "$cargoHome\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          $uvWheel = Join-Path $tools "uv.zip"
+          Get-Checked "https://files.pythonhosted.org/packages/08/a0/ab5b1850197bf407d095361b214352e40805441791fed35b891621cb1562/uv-0.9.17-py3-none-win_amd64.whl" `
+            "22fcc26755abebdf366becc529b2872a831ce8bb14b36b6a80d443a1d7f84d3b" $uvWheel
+          Expand-Archive -Force $uvWheel (Join-Path $tools "uv")
+          "$tools\uv\uv-0.9.17.data\scripts" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          $python = Join-Path $tools "python.zip"
+          Get-Checked "https://api.nuget.org/v3-flatcontainer/python/3.13.17/python.3.13.17.nupkg" `
+            "dce409744b088f94c6e37ba41f8100c384c27e029e843237364c602d30d475e5" $python
+          Expand-Archive -Force $python (Join-Path $tools "python")
+      - name: Set up Python environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Assert-Success { if ($LASTEXITCODE -ne 0) { throw "Command failed with exit code $LASTEXITCODE" } }
+          uv venv --python (Join-Path $env:GITHUB_WORKSPACE ".ci-tools\python\tools\python.exe"); Assert-Success
+          uv sync --locked --group dev --no-install-project; Assert-Success
+          uv run --no-sync maturin develop --uv; Assert-Success
+      - name: Run file transfer tests
+        shell: pwsh
+        run: |
+          uv run --no-sync pytest tests/test_transfers.py tests/test_running_download.py tests/test_server.py
+          if ($LASTEXITCODE -ne 0) { throw "pytest failed with exit code $LASTEXITCODE" }
