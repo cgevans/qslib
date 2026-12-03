@@ -47,10 +47,22 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   linux-wheels:
-    name: Linux x86-64 wheels
+    name: ${{ matrix.name }} wheels
     needs: [source]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            os: ubuntu-24.04
+            artifact: linux-x86_64-wheels
+            manylinux-image: quay.io/pypa/manylinux_2_28_x86_64@sha256:6b71f3eb976315642dc89ed5df0de5a0a7c21bcbdcbcfd6bec13a3679750cbe1
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            artifact: linux-aarch64-wheels
+            manylinux-image: quay.io/pypa/manylinux_2_28_aarch64@sha256:c46b924d373b6dcbfb4024b44041e803601f7d67d2bb6e68a9f78f486b95bd9d
     steps:
       - name: Check out workflow scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,7 +76,7 @@ jobs:
           persist-credentials: false
       - name: Build and smoke-test manylinux wheels
         env:
-          MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:6b71f3eb976315642dc89ed5df0de5a0a7c21bcbdcbcfd6bec13a3679750cbe1
+          MANYLINUX_IMAGE: ${{ matrix.manylinux-image }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -75,7 +87,7 @@ jobs:
             "$MANYLINUX_IMAGE" /bin/bash /build-wheels.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: linux-wheels
+          name: ${{ matrix.artifact }}
           path: dist/*.whl
           if-no-files-found: error
           retention-days: 7
@@ -197,7 +209,11 @@ jobs:
           path: dist
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: linux-wheels
+          name: linux-x86_64-wheels
+          path: dist/python
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: linux-aarch64-wheels
           path: dist/python
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:

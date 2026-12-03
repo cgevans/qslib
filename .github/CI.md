@@ -13,8 +13,8 @@ package. Forgejo checks also test the Rust workspace and build `qslib-server`
 for the Python HTTP tests, which fail if the server binary is missing. On
 Windows, Forgejo checks run the Python file transfer tests.
 
-Each release includes these Python wheels for Linux x86-64 (manylinux 2.28),
-Windows x86-64 and macOS arm64:
+Each release includes these Python wheels for Linux x86-64 and arm64
+(manylinux 2.28), Windows x86-64 and macOS arm64:
 
 - CPython 3.10+ ABI3 wheels
 - Free-threaded CPython 3.13 and 3.14 wheels
