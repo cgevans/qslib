@@ -9,6 +9,7 @@ from packaging.version import Version
 PLATFORMS = {
     "win_amd64": "windows-x86_64",
     "manylinux_2_28_x86_64": "linux-x86_64",
+    "manylinux_2_28_aarch64": "linux-aarch64",
 }
 
 
@@ -21,7 +22,8 @@ def platform_name(tag: str) -> str | None:
 def check(version_text: str, dist: Path) -> None:
     version = Version(version_text)
     abis = {"cp310-abi3", "cp313-cp313t", "cp314-cp314t"}
-    expected = {(platform, abi) for platform in ("linux-x86_64", "windows-x86_64", "macos-arm64") for abi in abis}
+    platforms = ("linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64")
+    expected = {(platform, abi) for platform in platforms for abi in abis}
     wheels = set()
     for wheel in dist.rglob("*.whl"):
         name, wheel_version, _, tags = parse_wheel_filename(wheel.name)

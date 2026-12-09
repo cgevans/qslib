@@ -34,15 +34,15 @@ permission. The GitHub release is created with the workflow's own
 2. The tag push starts **Release** on GitHub. It checks the tag as above, and
    that it is on `main`, then builds from the tagged commit:
    - CPython 3.10 ABI3 and free-threaded 3.13 and 3.14 wheels for Linux x86-64
-     (in a pinned manylinux 2.28 container), Windows x86-64 and macOS arm64,
-     each installed in a new environment. The 3.10 wheels are installed with
-     their dependencies and `qslib` is imported. Polars and pyarrow do not yet
-     provide free-threaded wheels, so the free-threaded wheels are installed
+     and arm64 (in pinned manylinux 2.28 containers), Windows x86-64 and macOS
+     arm64, each installed in a new environment. The 3.10 wheels are installed
+     with their dependencies and `qslib` is imported. Polars and pyarrow do not
+     yet provide free-threaded wheels, so the free-threaded wheels are installed
      without dependencies and only the `qslib._qslib` extension is loaded;
    - the source distribution, the static ARMv7 `qslib-server` binary and the
      Linux x86-64 `qs-monitor` bundle, each native file with a `.sha256` file.
 
-   It then checks the set of nine wheels and the source archive, and writes
+   It then checks the set of twelve wheels and the source archive, and writes
    `SHA256SUMS` for all files.
 3. The workflow then checks that the tag has not moved and publishes
    `qslib-core` before `qslib` to crates.io (cargo builds them from the tagged
